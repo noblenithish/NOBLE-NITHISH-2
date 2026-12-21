@@ -6,7 +6,7 @@ import com.example.core.ai.FirebaseJarvisAiService
 import com.example.core.ai.JarvisAiService
 import com.example.core.reminder.ReminderScheduler
 import com.example.core.speech.AndroidSpeechInputService
-import com.example.core.speech.AndroidSpeechOutputService
+import com.example.core.speech.JarvisSpeechOutputService
 import com.example.core.speech.SpeechInputService
 import com.example.core.speech.SpeechOutputService
 import com.example.data.local.OnboardingPreferences
@@ -34,5 +34,5 @@ class AppContainer(context: Context) {
 
     val aiService: JarvisAiService by lazy { FirebaseJarvisAiService() }
     val speechInput: SpeechInputService by lazy { AndroidSpeechInputService(appContext) }
-    val speechOutput: SpeechOutputService by lazy { AndroidSpeechOutputService(appContext) }
+    val speechOutput: SpeechOutputService by lazy { JarvisSpeechOutputService(appContext, onboardingPreferences) }
 }

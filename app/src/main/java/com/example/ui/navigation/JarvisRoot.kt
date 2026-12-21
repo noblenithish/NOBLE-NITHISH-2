@@ -187,7 +187,9 @@ private fun AuthenticatedShell(
                     userId = currentUserId,
                     userProfileRepository = container.userProfileRepository,
                     preferencesRepository = container.preferencesRepository,
-                    chatRepository = container.chatRepository
+                    chatRepository = container.chatRepository,
+                    onboardingPreferences = container.onboardingPreferences,
+                    speechOutput = container.speechOutput
                 ) as T
 
                 else -> error("Unknown ViewModel class: ${modelClass.name}")

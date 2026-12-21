@@ -5,6 +5,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -14,6 +16,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.local.JarvisVoiceProfile
 import com.example.data.model.PersonalityPreset
 import java.util.Locale
 
@@ -131,7 +134,50 @@ fun PersonalityScreen(
             )
 
             HorizontalDivider()
-            Text("Voice Tuning", style = MaterialTheme.typography.titleMedium)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("JARVIS Voice & Tuning", style = MaterialTheme.typography.titleMedium)
+                FilledTonalButton(
+                    onClick = viewModel::previewVoice,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("preview_voice_button")
+                ) {
+                    Icon(
+                        imageVector = if (state.isPreviewSpeaking) Icons.Rounded.Stop else Icons.Rounded.VolumeUp,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (state.isPreviewSpeaking) "Stop" else "Preview Voice")
+                }
+            }
+
+            JarvisVoiceProfile.entries.forEach { profile ->
+                val selected = state.voiceProfile == profile
+                ElevatedCard(
+                    onClick = { viewModel.selectVoiceProfile(profile) },
+                    colors = CardDefaults.elevatedCardColors(
+                        containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surface
+                    ),
+                    modifier = Modifier.fillMaxWidth().testTag("voice_profile_${profile.name}")
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
+                        Text(profile.displayName, style = MaterialTheme.typography.titleSmall)
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            profile.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
             PersonalitySlider(
                 label = String.format(Locale.US, "Voice Pitch (%.2fx)", prefs.voicePitch),
                 value = prefs.voicePitch.toFloat(),

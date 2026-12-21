@@ -3,6 +3,9 @@ package com.example.ui.settings
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.core.speech.SpeechOutputService
+import com.example.data.local.JarvisVoiceProfile
+import com.example.data.local.OnboardingPreferences
 import com.example.data.model.*
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.PreferencesRepository
@@ -15,6 +18,8 @@ import kotlinx.coroutines.launch
 data class SettingsUiState(
     val profile: UserProfile? = null,
     val preferences: AssistantPreferences = AssistantPreferences(),
+    val voiceProfile: JarvisVoiceProfile = JarvisVoiceProfile.CLASSIC_JARVIS,
+    val isPreviewSpeaking: Boolean = false,
     val statusMessage: String? = null,
     val error: String? = null
 )
@@ -23,7 +28,9 @@ class SettingsViewModel(
     private val userId: String,
     private val userProfileRepository: UserProfileRepository,
     private val preferencesRepository: PreferencesRepository,
-    private val chatRepository: ChatRepository
+    private val chatRepository: ChatRepository,
+    private val onboardingPreferences: OnboardingPreferences,
+    private val speechOutput: SpeechOutputService
 ) : ViewModel() {
 
     private val statusMessage = MutableStateFlow<String?>(null)
@@ -52,12 +59,22 @@ class SettingsViewModel(
     val uiState: StateFlow<SettingsUiState> = combine(
         profileFlow,
         prefsFlow,
+        onboardingPreferences.voiceProfile,
+        speechOutput.isSpeaking,
         statusMessage,
         localError
-    ) { profile, prefs, status, err ->
+    ) { values ->
+        val profile = values[0] as UserProfile?
+        val prefs = values[1] as AssistantPreferences
+        val voice = values[2] as JarvisVoiceProfile
+        val speaking = values[3] as Boolean
+        val status = values[4] as String?
+        val err = values[5] as String?
         SettingsUiState(
             profile = profile,
             preferences = prefs,
+            voiceProfile = voice,
+            isPreviewSpeaking = speaking,
             statusMessage = status,
             error = err
         )
@@ -70,6 +87,30 @@ class SettingsViewModel(
             preferencesRepository.savePreferences(userId, next)
                 .onFailure { localError.value = it.localizedMessage ?: "Failed to save preferences." }
         }
+    }
+
+    fun selectVoiceProfile(profile: JarvisVoiceProfile) {
+        viewModelScope.launch {
+            onboardingPreferences.setVoiceProfile(profile)
+        }
+    }
+
+    fun previewVoice() {
+        val state = uiState.value
+        if (state.isPreviewSpeaking) {
+            speechOutput.stop()
+            return
+        }
+        val name = state.preferences.assistantName.ifBlank { "JARVIS" }
+        speechOutput.speak(
+            text = "Good day. $name systems are online and operating at peak efficiency. How may I assist you?",
+            pitch = state.preferences.voicePitch.toFloat(),
+            rate = state.preferences.voiceRate.toFloat()
+        )
+    }
+
+    fun stopVoicePreview() {
+        speechOutput.stop()
     }
 
     fun updateDisplayName(newName: String) {
