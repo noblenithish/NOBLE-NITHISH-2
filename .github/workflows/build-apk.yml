@@ -35,8 +35,24 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Restore debug keystore
-        run: base64 -d debug.keystore.base64 > debug.keystore
+      - name: Restore or generate debug keystore
+        run: |
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+            echo "Restored debug.keystore from debug.keystore.base64"
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -noprompt \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated temporary debug.keystore (SHA-1 below):"
+            keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:"
+          fi
 
       - name: Build Debug APK
         run: gradle :app:assembleDebug --no-daemon
