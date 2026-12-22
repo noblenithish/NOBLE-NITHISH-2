@@ -65,11 +65,16 @@ class PermissionMonitor(private val context: Context) {
         Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
     )
 
-    fun openNotificationSettings(): Boolean = startSettingsIntent(
-        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+    fun openNotificationSettings(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startSettingsIntent(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                }
+            )
+        } else {
+            openAppDetailsSettings()
         }
-    )
 
     private fun startSettingsIntent(intent: Intent): Boolean = runCatching {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

@@ -54,12 +54,28 @@ jobs:
             keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:"
           fi
 
-      - name: Build Debug APK
+      - name: Ensure Firebase google-services.json is present
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ ! -f app/google-services.json ]; then
-            echo "::warning::app/google-services.json is missing; building with WARN strategy."
+          if [ ! -s app/google-services.json ]; then
+            if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+              if echo "$GOOGLE_SERVICES_JSON" | grep -q '"project_info"'; then
+                printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+              else
+                printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > app/google-services.json
+              fi
+              echo "Restored app/google-services.json from GOOGLE_SERVICES_JSON secret."
+            else
+              echo "::error::app/google-services.json is missing! Without it, the APK cannot initialize Firebase or open past the error screen."
+              echo "::error::Fix: Add your app/google-services.json content as a GitHub Secret named GOOGLE_SERVICES_JSON (Settings > Secrets and variables > Actions), or add app/google-services.json directly to a private repo."
+              exit 1
+            fi
           fi
-          gradle :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace
+          python3 -c "import json; d=json.load(open('app/google-services.json')); pkgs=[c['client_info']['android_client_info']['package_name'] for c in d.get('client',[])]; assert 'com.aistudio.jarvis.kxmpqr' in pkgs, f'Package mismatch: {pkgs}'; print('Verified google-services.json for com.aistudio.jarvis.kxmpqr')"
+
+      - name: Build Debug APK
+        run: gradle :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
