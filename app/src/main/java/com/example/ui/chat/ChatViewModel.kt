@@ -3,13 +3,23 @@ package com.example.ui.chat
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.core.ai.*
+import com.example.core.ai.LlmProvider
+import com.example.core.ai.PlannerRequestContext
+import com.example.core.automation.AutomationEngine
+import com.example.core.database.JarvisLocalRepository
 import com.example.core.speech.SpeechOutputService
-import com.example.data.model.*
+import com.example.data.local.OnboardingPreferences
+import com.example.data.model.AiModelOption
+import com.example.data.model.AssistantPreferences
+import com.example.data.model.ChatMessage
+import com.example.data.model.MessageSender
+import com.example.data.model.MessageSource
+import com.example.data.model.PersonalityPreset
 import com.example.data.repository.AssistantRepository
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.PreferencesRepository
 import com.example.data.repository.UserProfileRepository
+import com.example.integration.android.AndroidDeviceController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
@@ -23,6 +33,7 @@ data class ChatUiState(
     val presetLabel: String = PersonalityPreset.CLASSIC_JARVIS.displayName,
     val modelLabel: String = AiModelOption.GEMINI_FLASH.label,
     val isThinking: Boolean = false,
+    val lastExecutionNotice: String? = null,
     val error: String? = null
 )
 
@@ -33,13 +44,18 @@ class ChatViewModel(
     private val preferencesRepository: PreferencesRepository,
     private val chatRepository: ChatRepository,
     private val assistantRepository: AssistantRepository,
-    private val aiService: JarvisAiService,
+    private val llmProvider: LlmProvider,
+    private val automationEngine: AutomationEngine,
+    private val localRepository: JarvisLocalRepository,
+    private val onboardingPreferences: OnboardingPreferences,
+    private val deviceController: AndroidDeviceController,
     private val speechOutput: SpeechOutputService
 ) : ViewModel() {
 
     private val activeConvId = MutableStateFlow<String?>(null)
     private val isThinking = MutableStateFlow(false)
     private val streamingText = MutableStateFlow<String?>(null)
+    private val lastExecutionNotice = MutableStateFlow<String?>(null)
     private val error = MutableStateFlow<String?>(null)
 
     private val openTaskCount = assistantRepository.observeTasks(userId)
@@ -53,16 +69,13 @@ class ChatViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
     private val messagesFlow = activeConvId.flatMapLatest { id ->
-        if (id == null) {
-            flowOf(emptyList())
-        } else {
-            chatRepository.observeMessages(userId, id)
-                .catch { err ->
-                    Log.w(TAG, "Error observing chat messages", err)
-                    error.value = err.message ?: "Failed to load messages."
-                    emit(emptyList())
-                }
-        }
+        if (id == null) flowOf(emptyList())
+        else chatRepository.observeMessages(userId, id)
+            .catch { err ->
+                Log.w(TAG, "Error observing chat messages", err)
+                error.value = err.message ?: "Failed to load messages."
+                emit(emptyList())
+            }
     }
 
     private val preferencesFlow = preferencesRepository.observePreferences(userId)
@@ -74,6 +87,7 @@ class ChatViewModel(
         preferencesFlow,
         streamingText,
         isThinking,
+        lastExecutionNotice,
         error
     ) { values ->
         val convId = values[0] as String?
@@ -82,7 +96,8 @@ class ChatViewModel(
         val prefs = values[2] as AssistantPreferences
         val stream = values[3] as String?
         val thinking = values[4] as Boolean
-        val err = values[5] as String?
+        val notice = values[5] as String?
+        val err = values[6] as String?
 
         ChatUiState(
             activeConversationId = convId,
@@ -92,6 +107,7 @@ class ChatViewModel(
             presetLabel = prefs.resolvedPreset().displayName,
             modelLabel = prefs.resolvedModel().label,
             isThinking = thinking,
+            lastExecutionNotice = notice,
             error = err
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ChatUiState())
@@ -99,17 +115,23 @@ class ChatViewModel(
     fun selectConversation(conversationId: String) {
         activeConvId.value = conversationId
         streamingText.value = null
+        lastExecutionNotice.value = null
         error.value = null
     }
 
     fun startNewConversation() {
         activeConvId.value = null
         streamingText.value = null
+        lastExecutionNotice.value = null
         error.value = null
     }
 
     fun clearError() {
         error.value = null
+    }
+
+    fun clearExecutionNotice() {
+        lastExecutionNotice.value = null
     }
 
     fun speakMessage(text: String) {
@@ -126,9 +148,17 @@ class ChatViewModel(
         viewModelScope.launch {
             error.value = null
             streamingText.value = null
+            lastExecutionNotice.value = null
             isThinking.value = true
 
             try {
+                val localSettings = onboardingPreferences.localSettings.first()
+                if (localSettings.privacyKillSwitch) {
+                    error.value = "Privacy Kill-Switch is active. Disable it in Permissions & Security to resume."
+                    isThinking.value = false
+                    return@launch
+                }
+
                 val convId = activeConvId.value ?: run {
                     val created = chatRepository.createConversation(userId, text.take(48))
                     created.getOrThrow().also { activeConvId.value = it }
@@ -142,85 +172,64 @@ class ChatViewModel(
                     source = MessageSource.TEXT
                 ).getOrThrow()
 
-                when (val detected = IntentExtractor.extract(text)) {
-                    is DetectedAssistantAction.CreateTask -> {
-                        assistantRepository.createTask(
-                            userId = userId,
-                            title = detected.title,
-                            priority = detected.priority
-                        ).getOrThrow()
-                        val badge = "Task added • ${detected.priority.name}"
-                        val reply = "Done — I added \"${detected.title}\" (${detected.priority.name.lowercase()} priority) to your Tasks."
-                        chatRepository.appendMessage(
-                            userId = userId,
-                            conversationId = convId,
-                            sender = MessageSender.ASSISTANT,
-                            content = reply,
-                            source = MessageSource.TEXT,
-                            actionBadge = badge
-                        ).getOrThrow()
-                        isThinking.value = false
-                        return@launch
-                    }
-
-                    is DetectedAssistantAction.CreateReminder -> {
-                        assistantRepository.createReminder(
-                            userId = userId,
-                            title = detected.title,
-                            triggerAtMillis = detected.triggerAtMillis
-                        ).getOrThrow()
-                        val badge = "Reminder set • in ${detected.humanDelay}"
-                        val reply = "Reminder scheduled for ${detected.humanDelay} from now: \"${detected.title}\"."
-                        chatRepository.appendMessage(
-                            userId = userId,
-                            conversationId = convId,
-                            sender = MessageSender.ASSISTANT,
-                            content = reply,
-                            source = MessageSource.TEXT,
-                            actionBadge = badge
-                        ).getOrThrow()
-                        isThinking.value = false
-                        return@launch
-                    }
-
-                    null -> Unit
-                }
-
                 val prefs = preferencesRepository.getPreferencesOrDefault(userId)
                 val profile = userProfileRepository.observeProfile(userId).catch { emit(null) }.firstOrNull()
-                val history = chatRepository.getRecentMessages(userId, convId, limit = 12)
-                    .dropLast(1) // Exclude just-sent user prompt from prior history
+                val history = chatRepository.getRecentMessages(userId, convId, limit = 10).dropLast(1)
+                val memories = if (localSettings.useLongTermMemory) {
+                    localRepository.getEnabledMemories()
+                } else emptyList()
 
-                val context = AiRequestContext(
-                    userName = profile?.displayName ?: "User",
-                    preferences = prefs,
-                    recentHistory = history,
-                    openTaskCount = openTaskCount.value,
-                    upcomingReminderCount = activeReminderCount.value
+                val plan = llmProvider.planAndRespond(
+                    prompt = text,
+                    context = PlannerRequestContext(
+                        userName = profile?.displayName ?: "User",
+                        preferences = prefs,
+                        recentHistory = history,
+                        memories = memories,
+                        openTaskCount = openTaskCount.value,
+                        upcomingReminderCount = activeReminderCount.value,
+                        batteryPercent = deviceController.getTelemetry().batteryPercent,
+                        availableActionsCatalog = automationEngine.catalogText()
+                    )
                 )
 
-                var finalReply = ""
-                aiService.streamReply(text, context).collect { event ->
-                    when (event) {
-                        is AiStreamEvent.Partial -> streamingText.value = event.accumulatedText
-                        is AiStreamEvent.Complete -> finalReply = event.fullText
-                    }
+                if (localSettings.useLongTermMemory &&
+                    !plan.memorySuggestionLabel.isNullOrBlank() &&
+                    !plan.memorySuggestionValue.isNullOrBlank()
+                ) {
+                    localRepository.addOrUpdateMemory(
+                        label = plan.memorySuggestionLabel,
+                        value = plan.memorySuggestionValue,
+                        category = "Learned",
+                        source = "CHAT"
+                    )
                 }
 
-                streamingText.value = null
-                if (finalReply.isNotBlank()) {
-                    chatRepository.appendMessage(
-                        userId = userId,
-                        conversationId = convId,
-                        sender = MessageSender.ASSISTANT,
-                        content = finalReply,
-                        source = MessageSource.TEXT
-                    ).getOrThrow()
+                val badge = if (plan.steps.isNotEmpty()) {
+                    "${plan.steps.size} action step(s) planned"
+                } else null
+
+                chatRepository.appendMessage(
+                    userId = userId,
+                    conversationId = convId,
+                    sender = MessageSender.ASSISTANT,
+                    content = plan.assistantReply,
+                    source = MessageSource.TEXT,
+                    actionBadge = badge
+                ).getOrThrow()
+
+                if (plan.steps.isNotEmpty()) {
+                    launch {
+                        val outcomes = automationEngine.executePlan(text, plan.steps)
+                        if (outcomes.isNotEmpty()) {
+                            lastExecutionNotice.value = outcomes.joinToString(" • ")
+                        }
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Chat generation failed", e)
+                Log.e(TAG, "Chat planning failed", e)
                 streamingText.value = null
                 error.value = e.localizedMessage ?: "Unable to reach JARVIS AI right now."
             } finally {

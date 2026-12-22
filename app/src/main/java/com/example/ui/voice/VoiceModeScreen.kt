@@ -4,14 +4,16 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.*
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AllInclusive
+import androidx.compose.material.icons.rounded.CheckCircleOutline
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.VolumeOff
@@ -19,9 +21,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -30,11 +29,18 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.feature.common.HudStatusPill
+import com.example.feature.common.JarvisOrb
+import com.example.feature.common.OrbVisualMode
 
 @Composable
-fun VoiceModeScreen(viewModel: VoiceViewModel) {
+fun VoiceModeScreen(
+    viewModel: VoiceViewModel,
+    onOpenTaskExecution: () -> Unit = {}
+) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    var commandDraft by remember { mutableStateOf("") }
     var hasMicPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
@@ -51,31 +57,21 @@ fun VoiceModeScreen(viewModel: VoiceViewModel) {
         }
     }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "voiceOrb")
-    val pulse by infiniteTransition.animateFloat(
-        initialValue = 0.92f,
-        targetValue = 1.08f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulse"
-    )
-    val rotation by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 9000, easing = LinearEasing)
-        ),
-        label = "orbit"
-    )
+    val orbMode = when {
+        state.error != null && state.phase == VoiceOrbPhase.IDLE -> OrbVisualMode.ERROR
+        state.phase == VoiceOrbPhase.LISTENING -> OrbVisualMode.LISTENING
+        state.phase == VoiceOrbPhase.THINKING -> OrbVisualMode.THINKING
+        state.phase == VoiceOrbPhase.SPEAKING -> OrbVisualMode.SPEAKING
+        else -> OrbVisualMode.IDLE
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(24.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -85,12 +81,15 @@ fun VoiceModeScreen(viewModel: VoiceViewModel) {
             Column {
                 Text(stringResource(R.string.voice_title), style = MaterialTheme.typography.headlineMedium)
                 Text(
-                    state.assistantName.uppercase(),
+                    "${state.assistantName.uppercase()} • WAKE: \"${state.wakeWord}\"",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 if (state.phase != VoiceOrbPhase.IDLE) {
                     FilledTonalIconButton(
                         onClick = viewModel::stopAllVoice,
@@ -106,105 +105,58 @@ fun VoiceModeScreen(viewModel: VoiceViewModel) {
                     onClick = viewModel::toggleHandsFree,
                     label = { Text(stringResource(R.string.voice_hands_free)) },
                     leadingIcon = {
-                        Icon(Icons.Rounded.AllInclusive, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(
+                            Icons.Rounded.AllInclusive,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
                     },
-                    modifier = Modifier.testTag("voice_hands_free_chip")
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("voice_hands_free_chip")
                 )
             }
         }
 
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            val primary = MaterialTheme.colorScheme.primary
-            val secondary = MaterialTheme.colorScheme.secondary
-            val tertiary = MaterialTheme.colorScheme.tertiary
+        HudStatusPill(
+            label = when (state.phase) {
+                VoiceOrbPhase.IDLE -> if (hasMicPermission) "STANDBY • TAP ORB TO SPEAK" else "MIC PERMISSION REQUIRED"
+                VoiceOrbPhase.LISTENING -> "LISTENING..."
+                VoiceOrbPhase.THINKING -> "SYNTHESIZING PLAN..."
+                VoiceOrbPhase.SPEAKING -> "SPEAKING • TAP TO INTERRUPT"
+            },
+            accentColor = when (orbMode) {
+                OrbVisualMode.ERROR -> MaterialTheme.colorScheme.error
+                OrbVisualMode.LISTENING -> MaterialTheme.colorScheme.tertiary
+                OrbVisualMode.SPEAKING -> MaterialTheme.colorScheme.secondary
+                else -> MaterialTheme.colorScheme.primary
+            },
+            icon = if (state.phase == VoiceOrbPhase.LISTENING) Icons.Rounded.GraphicEq else Icons.Rounded.Mic
+        )
 
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(250.dp)
-                    .clip(CircleShape)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = ripple(bounded = false),
-                        onClick = {
-                            if (hasMicPermission) {
-                                viewModel.onOrbTap()
-                            } else {
-                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            }
-                        }
-                    )
-                    .testTag("voice_orb_button")
-            ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val activeColor = when (state.phase) {
-                        VoiceOrbPhase.IDLE -> primary
-                        VoiceOrbPhase.LISTENING -> tertiary
-                        VoiceOrbPhase.THINKING -> primary
-                        VoiceOrbPhase.SPEAKING -> secondary
-                    }
-                    val reactiveBoost = if (state.phase == VoiceOrbPhase.LISTENING) state.rmsLevel * 0.28f else 0f
-                    val scale = pulse + reactiveBoost
-                    val radius = size.minDimension * 0.32f * scale
-
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            listOf(activeColor.copy(alpha = 0.40f), activeColor.copy(alpha = 0.0f))
-                        ),
-                        radius = radius * 1.55f
-                    )
-                    drawCircle(
-                        color = activeColor,
-                        radius = radius,
-                        style = Stroke(width = 5.dp.toPx())
-                    )
-                    drawArc(
-                        color = activeColor.copy(alpha = 0.55f),
-                        startAngle = rotation,
-                        sweepAngle = 110f,
-                        useCenter = false,
-                        style = Stroke(width = 3.dp.toPx()),
-                        topLeft = androidx.compose.ui.geometry.Offset(
-                            center.x - radius * 1.18f,
-                            center.y - radius * 1.18f
-                        ),
-                        size = androidx.compose.ui.geometry.Size(radius * 2.36f, radius * 2.36f)
-                    )
-                    drawCircle(
-                        color = activeColor.copy(alpha = 0.20f),
-                        radius = radius * 0.82f
-                    )
+        JarvisOrb(
+            mode = orbMode,
+            rmsLevel = state.rmsLevel,
+            size = 248.dp,
+            icon = if (state.phase == VoiceOrbPhase.LISTENING) Icons.Rounded.Stop else Icons.Rounded.Mic,
+            contentDescriptionText = "Toggle Voice Interaction",
+            onClick = {
+                if (hasMicPermission || state.phase == VoiceOrbPhase.SPEAKING) {
+                    viewModel.onOrbTap()
+                } else {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
+            },
+            modifier = Modifier.testTag("voice_orb_button")
+        )
 
-                Icon(
-                    imageVector = if (state.phase == VoiceOrbPhase.LISTENING) Icons.Rounded.Stop else Icons.Rounded.Mic,
-                    contentDescription = "Toggle Voice Interaction",
-                    tint = MaterialTheme.colorScheme.onBackground,
-                    modifier = Modifier.size(44.dp)
-                )
-            }
-
-            Spacer(Modifier.height(16.dp))
+        if (state.liveTranscript.isNotBlank()) {
             Text(
-                text = when (state.phase) {
-                    VoiceOrbPhase.IDLE -> if (hasMicPermission) "Tap orb to speak" else "Tap orb to grant microphone access"
-                    VoiceOrbPhase.LISTENING -> "Listening..."
-                    VoiceOrbPhase.THINKING -> "Synthesizing response..."
-                    VoiceOrbPhase.SPEAKING -> "Speaking — tap orb to interrupt"
-                },
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary
+                text = "\"${state.liveTranscript}\"",
+                style = MaterialTheme.typography.bodyLarge,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.widthIn(max = 460.dp)
             )
-
-            if (state.liveTranscript.isNotBlank()) {
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "\"${state.liveTranscript}\"",
-                    style = MaterialTheme.typography.bodyLarge,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.widthIn(max = 440.dp)
-                )
-            }
         }
 
         Surface(
@@ -230,5 +182,80 @@ fun VoiceModeScreen(viewModel: VoiceViewModel) {
                 }
             }
         }
+
+        AnimatedVisibility(visible = !state.lastActionSummary.isNullOrBlank()) {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 560.dp)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Rounded.CheckCircleOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Action Status",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = state.lastActionSummary.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    TextButton(
+                        onClick = onOpenTaskExecution,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("voice_open_tasks_button")
+                    ) {
+                        Text("Open Task Execution & Approvals")
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 560.dp)
+                .imePadding(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = commandDraft,
+                onValueChange = { commandDraft = it },
+                placeholder = { Text("Type a voice command...") },
+                singleLine = true,
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("voice_command_input")
+            )
+            FilledIconButton(
+                onClick = {
+                    val toSend = commandDraft
+                    commandDraft = ""
+                    viewModel.submitTypedOrWakeCommand(toSend)
+                },
+                enabled = commandDraft.isNotBlank() && state.phase != VoiceOrbPhase.THINKING,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("voice_command_send_button")
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Submit voice command")
+            }
+        }
     }
 }
+

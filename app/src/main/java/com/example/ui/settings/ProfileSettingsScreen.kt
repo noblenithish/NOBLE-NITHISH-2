@@ -21,25 +21,43 @@ import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.core.database.JarvisLocalRepository
+import com.example.data.local.JarvisLocalSettings
+import com.example.data.local.LlmProviderOption
+import com.example.data.local.OnboardingPreferences
 import com.example.data.model.AiModelOption
 import com.example.data.model.AppThemeMode
 import com.example.ui.auth.signOut
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileSettingsScreen(
     viewModel: SettingsViewModel,
+    onboardingPreferences: OnboardingPreferences,
+    localRepository: JarvisLocalRepository,
     onOpenPersonality: () -> Unit,
+    onOpenServices: () -> Unit,
+    onOpenSecurity: () -> Unit,
+    onOpenHistory: () -> Unit,
     onSignedOut: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val prefs = state.preferences
+    val localSettings by onboardingPreferences.localSettings.collectAsStateWithLifecycle(
+        initialValue = JarvisLocalSettings()
+    )
+    val memories by localRepository.memories.collectAsStateWithLifecycle(initialValue = emptyList())
+
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
+    var wakeWordDraft by remember(localSettings.wakeWord) { mutableStateOf(localSettings.wakeWord) }
     var showEditNameDialog by remember { mutableStateOf(false) }
+    var showAddMemoryDialog by remember { mutableStateOf(false) }
     var showClearConfirmDialog by remember { mutableStateOf(false) }
+    var localNotice by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         topBar = {
@@ -97,7 +115,38 @@ fun ProfileSettingsScreen(
                 }
             }
 
-            state.statusMessage?.let { msg ->
+            // Quick navigation to system screens
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onOpenServices,
+                    modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("settings_services_button")
+                ) {
+                    Icon(Icons.Rounded.Hub, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Services")
+                }
+                OutlinedButton(
+                    onClick = onOpenSecurity,
+                    modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("settings_security_button")
+                ) {
+                    Icon(Icons.Rounded.Shield, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Security")
+                }
+                OutlinedButton(
+                    onClick = onOpenHistory,
+                    modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("settings_history_button")
+                ) {
+                    Icon(Icons.Rounded.History, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("History")
+                }
+            }
+
+            (localNotice ?: state.statusMessage)?.let { msg ->
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     shape = MaterialTheme.shapes.small,
@@ -108,7 +157,13 @@ fun ProfileSettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(msg, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                        IconButton(onClick = viewModel::clearStatus) {
+                        IconButton(
+                            onClick = {
+                                localNotice = null
+                                viewModel.clearStatus()
+                            },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
                             Icon(Icons.Rounded.Close, contentDescription = "Dismiss")
                         }
                     }
@@ -131,8 +186,94 @@ fun ProfileSettingsScreen(
                             modifier = Modifier.weight(1f),
                             style = MaterialTheme.typography.bodySmall
                         )
-                        IconButton(onClick = viewModel::clearStatus) {
+                        IconButton(
+                            onClick = viewModel::clearStatus,
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
                             Icon(Icons.Rounded.Close, contentDescription = "Dismiss")
+                        }
+                    }
+                }
+            }
+
+            // Wake-word customization
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("Wake-Word Activation", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Phrase recognized by the foreground microphone service (default: JARVIS).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = wakeWordDraft,
+                            onValueChange = { wakeWordDraft = it },
+                            label = { Text("Wake Word") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f).testTag("wake_word_input")
+                        )
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    onboardingPreferences.setWakeWord(wakeWordDraft)
+                                    localNotice = "Wake word updated to \"${wakeWordDraft.trim().uppercase().ifBlank { "JARVIS" }}\"."
+                                }
+                            },
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("save_wake_word_button")
+                        ) {
+                            Text("Save")
+                        }
+                    }
+                }
+            }
+
+            // LLM Provider Abstraction
+            Text("LLM Provider", style = MaterialTheme.typography.titleMedium)
+            LlmProviderOption.entries.forEach { provider ->
+                val selected = localSettings.llmProvider == provider
+                Card(
+                    onClick = {
+                        if (provider.isAvailableNow) {
+                            scope.launch { onboardingPreferences.setLlmProvider(provider) }
+                        } else {
+                            localNotice = "Custom backend proxy requires a hosted server URL before activation."
+                        }
+                    },
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = selected,
+                            enabled = provider.isAvailableNow,
+                            onClick = {
+                                if (provider.isAvailableNow) {
+                                    scope.launch { onboardingPreferences.setLlmProvider(provider) }
+                                }
+                            }
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(provider.label, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                provider.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
@@ -165,6 +306,103 @@ fun ProfileSettingsScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                    }
+                }
+            }
+
+            // Long-term memory controls (Room)
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Long-Term Memory (Local)", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Stored on-device in Room and included in AI planning when enabled.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = localSettings.useLongTermMemory,
+                            onCheckedChange = { enabled ->
+                                scope.launch { onboardingPreferences.setUseLongTermMemory(enabled) }
+                            },
+                            modifier = Modifier.testTag("memory_enabled_switch")
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { showAddMemoryDialog = true },
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("add_memory_button")
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Add Memory")
+                        }
+                        if (memories.isNotEmpty()) {
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        localRepository.clearAllMemories()
+                                        localNotice = "All local memory entries cleared."
+                                    }
+                                },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Text("Clear All")
+                            }
+                        }
+                    }
+
+                    if (memories.isEmpty()) {
+                        Text(
+                            "No saved memory entries yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        memories.forEach { entry ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = entry.enabled,
+                                        onCheckedChange = { checked ->
+                                            scope.launch { localRepository.setMemoryEnabled(entry.id, checked) }
+                                        }
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(entry.label, style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            "${entry.value} • ${entry.category}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { scope.launch { localRepository.deleteMemory(entry.id) } },
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) {
+                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete memory")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -246,6 +484,54 @@ fun ProfileSettingsScreen(
         )
     }
 
+    if (showAddMemoryDialog) {
+        var labelDraft by remember { mutableStateOf("") }
+        var valueDraft by remember { mutableStateOf("") }
+        var categoryDraft by remember { mutableStateOf("Preference") }
+        AlertDialog(
+            onDismissRequest = { showAddMemoryDialog = false },
+            title = { Text("Add Long-Term Memory") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = labelDraft,
+                        onValueChange = { labelDraft = it },
+                        label = { Text("Label (e.g., Favorite Cinema)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = valueDraft,
+                        onValueChange = { valueDraft = it },
+                        label = { Text("Value") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = categoryDraft,
+                        onValueChange = { categoryDraft = it },
+                        label = { Text("Category") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            localRepository.addOrUpdateMemory(labelDraft, valueDraft, categoryDraft, source = "USER")
+                        }
+                        showAddMemoryDialog = false
+                    },
+                    enabled = labelDraft.isNotBlank() && valueDraft.isNotBlank()
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddMemoryDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     if (showClearConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showClearConfirmDialog = false },
@@ -266,3 +552,4 @@ fun ProfileSettingsScreen(
         )
     }
 }
+

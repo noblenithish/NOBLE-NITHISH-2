@@ -30,10 +30,11 @@ import com.example.data.model.ChatMessage
 import com.example.data.model.MessageSender
 
 private val quickPrompts = listOf(
-    "Give me my daily briefing",
-    "Remind me in 20 minutes to stretch",
-    "Add a high priority task to review notes",
-    "Help me plan a focused 45-minute sprint"
+    "Open YouTube",
+    "Check my battery status",
+    "Plan my evening",
+    "Find movie tickets for tonight",
+    "Remind me in 20 minutes to stretch"
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -41,7 +42,9 @@ private val quickPrompts = listOf(
 fun ChatScreen(
     viewModel: ChatViewModel,
     onOpenVoiceMode: () -> Unit,
-    onOpenPersonality: () -> Unit
+    onOpenPersonality: () -> Unit,
+    onOpenTaskExecution: () -> Unit = {},
+    onOpenHistory: () -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var input by remember { mutableStateOf("") }
@@ -76,6 +79,14 @@ fun ChatScreen(
                 }
             },
             actions = {
+                IconButton(
+                    onClick = onOpenHistory,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("chat_history_button")
+                ) {
+                    Icon(Icons.Rounded.History, contentDescription = "Conversation History")
+                }
                 IconButton(
                     onClick = onOpenPersonality,
                     modifier = Modifier
@@ -183,6 +194,53 @@ fun ChatScreen(
             }
         }
 
+        AnimatedVisibility(visible = !state.lastExecutionNotice.isNullOrBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.AccountTree,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = state.lastExecutionNotice.orEmpty(),
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = onOpenTaskExecution,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("chat_open_tasks_button")
+                    ) {
+                        Text("View")
+                    }
+                    IconButton(
+                        onClick = viewModel::clearExecutionNotice,
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Dismiss execution notice",
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+            }
+        }
+
         AnimatedVisibility(visible = state.error != null) {
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,
@@ -201,7 +259,10 @@ fun ChatScreen(
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.weight(1f)
                     )
-                    IconButton(onClick = viewModel::clearError) {
+                    IconButton(
+                        onClick = viewModel::clearError,
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
                         Icon(
                             Icons.Rounded.Close,
                             contentDescription = "Dismiss error",
@@ -331,27 +392,27 @@ private fun ChatBubble(
                 )
 
                 if (!isUser && !isStreaming) {
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         IconButton(
                             onClick = onSpeak,
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.minimumInteractiveComponentSize()
                         ) {
                             Icon(
                                 Icons.Rounded.VolumeUp,
                                 contentDescription = "Read aloud",
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(18.dp),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         IconButton(
                             onClick = { clipboard.setText(AnnotatedString(message.content)) },
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.minimumInteractiveComponentSize()
                         ) {
                             Icon(
                                 Icons.Rounded.ContentCopy,
                                 contentDescription = "Copy response",
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(18.dp),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }

@@ -3,15 +3,22 @@ package com.example.ui.voice
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.core.ai.*
+import com.example.core.ai.LlmProvider
+import com.example.core.ai.PlannerRequestContext
+import com.example.core.automation.AutomationEngine
+import com.example.core.database.JarvisLocalRepository
 import com.example.core.speech.SpeechInputService
 import com.example.core.speech.SpeechListenState
 import com.example.core.speech.SpeechOutputService
-import com.example.data.model.*
+import com.example.data.local.OnboardingPreferences
+import com.example.data.model.AssistantPreferences
+import com.example.data.model.MessageSender
+import com.example.data.model.MessageSource
 import com.example.data.repository.AssistantRepository
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.PreferencesRepository
 import com.example.data.repository.UserProfileRepository
+import com.example.integration.android.AndroidDeviceController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -20,9 +27,11 @@ enum class VoiceOrbPhase { IDLE, LISTENING, THINKING, SPEAKING }
 
 data class VoiceUiState(
     val assistantName: String = "JARVIS",
+    val wakeWord: String = "JARVIS",
     val phase: VoiceOrbPhase = VoiceOrbPhase.IDLE,
     val liveTranscript: String = "",
-    val lastAssistantReply: String = "Tap the orb and speak naturally.",
+    val lastAssistantReply: String = "Tap the orb or say \"JARVIS\" when background listening is active.",
+    val lastActionSummary: String? = null,
     val rmsLevel: Float = 0f,
     val handsFreeLoop: Boolean = true,
     val error: String? = null
@@ -34,7 +43,11 @@ class VoiceViewModel(
     private val preferencesRepository: PreferencesRepository,
     private val chatRepository: ChatRepository,
     private val assistantRepository: AssistantRepository,
-    private val aiService: JarvisAiService,
+    private val llmProvider: LlmProvider,
+    private val automationEngine: AutomationEngine,
+    private val localRepository: JarvisLocalRepository,
+    private val onboardingPreferences: OnboardingPreferences,
+    private val deviceController: AndroidDeviceController,
     private val speechInput: SpeechInputService,
     private val speechOutput: SpeechOutputService
 ) : ViewModel() {
@@ -42,7 +55,8 @@ class VoiceViewModel(
     private var voiceConversationId: String? = null
     private val thinking = MutableStateFlow(false)
     private val handsFree = MutableStateFlow(true)
-    private val lastReply = MutableStateFlow("Tap the orb and speak naturally.")
+    private val lastReply = MutableStateFlow("Tap the orb or speak naturally.")
+    private val lastActionSummary = MutableStateFlow<String?>(null)
     private val localError = MutableStateFlow<String?>(null)
 
     private val preferencesFlow = preferencesRepository.observePreferences(userId)
@@ -56,8 +70,10 @@ class VoiceViewModel(
         thinking,
         handsFree,
         lastReply,
+        lastActionSummary,
         localError,
-        preferencesFlow
+        preferencesFlow,
+        onboardingPreferences.localSettings
     ) { values ->
         val listenState = values[0] as SpeechListenState
         val partial = values[1] as String
@@ -66,8 +82,10 @@ class VoiceViewModel(
         val isThinking = values[4] as Boolean
         val loop = values[5] as Boolean
         val reply = values[6] as String
-        val err = values[7] as String?
-        val prefs = values[8] as AssistantPreferences
+        val actionSummary = values[7] as String?
+        val err = values[8] as String?
+        val prefs = values[9] as AssistantPreferences
+        val local = values[10] as com.example.data.local.JarvisLocalSettings
 
         val phase = when {
             isThinking -> VoiceOrbPhase.THINKING
@@ -78,9 +96,11 @@ class VoiceViewModel(
 
         VoiceUiState(
             assistantName = prefs.assistantName,
+            wakeWord = local.wakeWord,
             phase = phase,
             liveTranscript = partial,
             lastAssistantReply = reply,
+            lastActionSummary = actionSummary,
             rmsLevel = rms,
             handsFreeLoop = loop,
             error = err ?: (listenState as? SpeechListenState.Error)?.message
@@ -116,11 +136,28 @@ class VoiceViewModel(
         }
     }
 
+    fun submitTypedOrWakeCommand(command: String) {
+        val trimmed = command.trim()
+        if (trimmed.isBlank()) {
+            startListening()
+            return
+        }
+        handleSpokenInput(trimmed)
+    }
+
     private fun handleSpokenInput(spokenText: String) {
         viewModelScope.launch {
             thinking.value = true
             localError.value = null
+            lastActionSummary.value = null
             try {
+                val localSettings = onboardingPreferences.localSettings.first()
+                if (localSettings.privacyKillSwitch) {
+                    thinking.value = false
+                    localError.value = "Privacy Kill-Switch is active. Disable it in Permissions & Security to resume."
+                    return@launch
+                }
+
                 val convId = voiceConversationId ?: run {
                     chatRepository.createConversation(userId, "Voice Session")
                         .getOrThrow()
@@ -136,45 +173,57 @@ class VoiceViewModel(
                 ).getOrThrow()
 
                 val prefs = preferencesRepository.getPreferencesOrDefault(userId)
-                var actionBadge: String? = null
-                val replyText: String = when (val action = IntentExtractor.extract(spokenText)) {
-                    is DetectedAssistantAction.CreateTask -> {
-                        assistantRepository.createTask(userId, action.title, priority = action.priority).getOrThrow()
-                        actionBadge = "Task added • ${action.priority.name}"
-                        "Added ${action.title} to your tasks."
-                    }
+                val profile = userProfileRepository.observeProfile(userId).catch { emit(null) }.firstOrNull()
+                val openTasks = assistantRepository.observeTasks(userId).catch { emit(emptyList()) }
+                    .first().count { !it.isCompleted }
+                val activeReminders = assistantRepository.observeReminders(userId).catch { emit(emptyList()) }
+                    .first().count { !it.isDone }
+                val history = chatRepository.getRecentMessages(userId, convId, limit = 8).dropLast(1)
+                val memories = if (localSettings.useLongTermMemory) {
+                    localRepository.getEnabledMemories()
+                } else emptyList()
 
-                    is DetectedAssistantAction.CreateReminder -> {
-                        assistantRepository.createReminder(userId, action.title, action.triggerAtMillis).getOrThrow()
-                        actionBadge = "Reminder set • in ${action.humanDelay}"
-                        "Reminder set for ${action.humanDelay} from now."
-                    }
+                val plan = llmProvider.planAndRespond(
+                    prompt = spokenText,
+                    context = PlannerRequestContext(
+                        userName = profile?.displayName ?: "User",
+                        preferences = prefs,
+                        recentHistory = history,
+                        memories = memories,
+                        openTaskCount = openTasks,
+                        upcomingReminderCount = activeReminders,
+                        batteryPercent = deviceController.getTelemetry().batteryPercent,
+                        availableActionsCatalog = automationEngine.catalogText()
+                    )
+                )
 
-                    null -> {
-                        val profile = userProfileRepository.observeProfile(userId).catch { emit(null) }.firstOrNull()
-                        val openTasks = assistantRepository.observeTasks(userId).catch { emit(emptyList()) }
-                            .first().count { !it.isCompleted }
-                        val activeReminders = assistantRepository.observeReminders(userId).catch { emit(emptyList()) }
-                            .first().count { !it.isDone }
-                        val history = chatRepository.getRecentMessages(userId, convId, limit = 8).dropLast(1)
+                // Save memory suggestion if enabled
+                if (localSettings.useLongTermMemory &&
+                    !plan.memorySuggestionLabel.isNullOrBlank() &&
+                    !plan.memorySuggestionValue.isNullOrBlank()
+                ) {
+                    localRepository.addOrUpdateMemory(
+                        label = plan.memorySuggestionLabel,
+                        value = plan.memorySuggestionValue,
+                        category = "Learned",
+                        source = "VOICE"
+                    )
+                }
 
-                        val aiContext = AiRequestContext(
-                            userName = profile?.displayName ?: "User",
-                            preferences = prefs,
-                            recentHistory = history,
-                            openTaskCount = openTasks,
-                            upcomingReminderCount = activeReminders
-                        )
+                val replyText = plan.assistantReply
+                lastReply.value = replyText
+                thinking.value = false
 
-                        var completeText = ""
-                        aiService.streamReply(spokenText, aiContext).collect { event ->
-                            when (event) {
-                                is AiStreamEvent.Partial -> lastReply.value = event.accumulatedText
-                                is AiStreamEvent.Complete -> completeText = event.fullText
-                            }
+                // Execute planned steps via AutomationEngine (confirmation gate pauses automatically)
+                var badge: String? = null
+                if (plan.steps.isNotEmpty()) {
+                    launch {
+                        val outcomes = automationEngine.executePlan(spokenText, plan.steps)
+                        if (outcomes.isNotEmpty()) {
+                            lastActionSummary.value = outcomes.joinToString("\n")
                         }
-                        completeText
                     }
+                    badge = "${plan.steps.size} action step(s) queued"
                 }
 
                 chatRepository.appendMessage(
@@ -183,11 +232,8 @@ class VoiceViewModel(
                     sender = MessageSender.ASSISTANT,
                     content = replyText,
                     source = MessageSource.VOICE,
-                    actionBadge = actionBadge
+                    actionBadge = badge
                 ).getOrThrow()
-
-                lastReply.value = replyText
-                thinking.value = false
 
                 if (prefs.autoSpeakReplies) {
                     speechOutput.speak(

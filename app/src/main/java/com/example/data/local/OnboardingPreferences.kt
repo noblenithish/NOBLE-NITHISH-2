@@ -52,11 +52,46 @@ enum class JarvisVoiceProfile(
     }
 }
 
+enum class LlmProviderOption(
+    val label: String,
+    val subtitle: String,
+    val isAvailableNow: Boolean
+) {
+    FIREBASE_GEMINI(
+        label = "Firebase AI Logic (Gemini)",
+        subtitle = "Active • Zero-key App Check protected cloud inference",
+        isAvailableNow = true
+    ),
+    CUSTOM_BACKEND(
+        label = "Custom Backend Proxy",
+        subtitle = "Interface ready • Configure a server proxy URL to activate",
+        isAvailableNow = false
+    );
+
+    companion object {
+        fun fromKey(key: String?): LlmProviderOption =
+            entries.firstOrNull { it.name == key } ?: FIREBASE_GEMINI
+    }
+}
+
+data class JarvisLocalSettings(
+    val onboardingDone: Boolean = false,
+    val voiceProfile: JarvisVoiceProfile = JarvisVoiceProfile.CLASSIC_JARVIS,
+    val wakeWord: String = "JARVIS",
+    val useLongTermMemory: Boolean = true,
+    val privacyKillSwitch: Boolean = false,
+    val llmProvider: LlmProviderOption = LlmProviderOption.FIREBASE_GEMINI
+)
+
 private val Context.jarvisDataStore by preferencesDataStore(name = "jarvis_onboarding_prefs")
 
 class OnboardingPreferences(private val context: Context) {
     private val keyOnboardingDone = booleanPreferencesKey("onboarding_done")
     private val keyVoiceProfile = stringPreferencesKey("voice_profile")
+    private val keyWakeWord = stringPreferencesKey("wake_word")
+    private val keyUseMemory = booleanPreferencesKey("use_long_term_memory")
+    private val keyPrivacyKillSwitch = booleanPreferencesKey("privacy_kill_switch")
+    private val keyLlmProvider = stringPreferencesKey("llm_provider")
 
     val onboardingDone: Flow<Boolean> = context.jarvisDataStore.data.map { prefs ->
         prefs[keyOnboardingDone] ?: false
@@ -66,15 +101,39 @@ class OnboardingPreferences(private val context: Context) {
         JarvisVoiceProfile.fromKey(prefs[keyVoiceProfile])
     }
 
+    val localSettings: Flow<JarvisLocalSettings> = context.jarvisDataStore.data.map { prefs ->
+        JarvisLocalSettings(
+            onboardingDone = prefs[keyOnboardingDone] ?: false,
+            voiceProfile = JarvisVoiceProfile.fromKey(prefs[keyVoiceProfile]),
+            wakeWord = prefs[keyWakeWord].orEmpty().ifBlank { "JARVIS" },
+            useLongTermMemory = prefs[keyUseMemory] ?: true,
+            privacyKillSwitch = prefs[keyPrivacyKillSwitch] ?: false,
+            llmProvider = LlmProviderOption.fromKey(prefs[keyLlmProvider])
+        )
+    }
+
     suspend fun setOnboardingDone(done: Boolean) {
-        context.jarvisDataStore.edit { prefs ->
-            prefs[keyOnboardingDone] = done
-        }
+        context.jarvisDataStore.edit { prefs -> prefs[keyOnboardingDone] = done }
     }
 
     suspend fun setVoiceProfile(profile: JarvisVoiceProfile) {
-        context.jarvisDataStore.edit { prefs ->
-            prefs[keyVoiceProfile] = profile.name
-        }
+        context.jarvisDataStore.edit { prefs -> prefs[keyVoiceProfile] = profile.name }
+    }
+
+    suspend fun setWakeWord(word: String) {
+        val cleaned = word.trim().uppercase().take(20).ifBlank { "JARVIS" }
+        context.jarvisDataStore.edit { prefs -> prefs[keyWakeWord] = cleaned }
+    }
+
+    suspend fun setUseLongTermMemory(enabled: Boolean) {
+        context.jarvisDataStore.edit { prefs -> prefs[keyUseMemory] = enabled }
+    }
+
+    suspend fun setPrivacyKillSwitch(enabled: Boolean) {
+        context.jarvisDataStore.edit { prefs -> prefs[keyPrivacyKillSwitch] = enabled }
+    }
+
+    suspend fun setLlmProvider(provider: LlmProviderOption) {
+        context.jarvisDataStore.edit { prefs -> prefs[keyLlmProvider] = provider.name }
     }
 }

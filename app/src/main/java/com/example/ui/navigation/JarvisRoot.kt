@@ -2,6 +2,7 @@ package com.example.ui.navigation
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -18,9 +19,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.*
 import com.example.R
+import com.example.WakeLaunchRequest
 import com.example.data.model.AppThemeMode
 import com.example.data.model.AssistantPreferences
 import com.example.di.AppContainer
+import com.example.feature.automation.TaskExecutionScreen
+import com.example.feature.dashboard.JarvisDashboardScreen
+import com.example.feature.screenintelligence.ScreenIntelligenceScreen
+import com.example.feature.services.ConnectedServicesScreen
+import com.example.feature.settings.PermissionsSecurityScreen
+import com.example.feature.splash.SplashScreen
 import com.example.ui.assistant.AssistantScreen
 import com.example.ui.assistant.AssistantViewModel
 import com.example.ui.auth.AuthScreen
@@ -42,6 +50,8 @@ import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
@@ -51,14 +61,19 @@ private enum class MainTab(
     val labelRes: Int,
     val icon: ImageVector
 ) {
-    CHAT("chat", R.string.nav_chat, Icons.Rounded.ChatBubbleOutline),
+    DASHBOARD("dashboard", R.string.nav_dashboard, Icons.Rounded.SpaceDashboard),
     VOICE("voice", R.string.nav_voice, Icons.Rounded.GraphicEq),
+    CHAT("chat", R.string.nav_chat, Icons.Rounded.ChatBubbleOutline),
     ASSISTANT("assistant", R.string.nav_assistant, Icons.Rounded.CheckCircleOutline),
-    HISTORY("history", R.string.nav_history, Icons.Rounded.History),
     SETTINGS("settings", R.string.nav_settings, Icons.Rounded.PersonOutline)
 }
 
 private const val ROUTE_PERSONALITY = "personality"
+private const val ROUTE_TASK_EXECUTION = "task_execution"
+private const val ROUTE_SCREEN_INTEL = "screen_intel"
+private const val ROUTE_SERVICES = "services"
+private const val ROUTE_SECURITY = "security"
+private const val ROUTE_HISTORY = "history"
 
 internal fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     val listener = FirebaseAuth.AuthStateListener { auth ->
@@ -69,13 +84,19 @@ internal fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
 }
 
 @Composable
-fun JarvisRoot(container: AppContainer) {
+fun JarvisRoot(
+    container: AppContainer,
+    wakeLaunchFlow: StateFlow<WakeLaunchRequest> = remember { MutableStateFlow(WakeLaunchRequest()) },
+    onWakeHandled: () -> Unit = {}
+) {
     val onboardingDone by container.onboardingPreferences.onboardingDone
         .collectAsStateWithLifecycle(initialValue = null)
     val currentUser by Firebase.auth.authStateFlow()
         .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+
+    var splashDone by remember { mutableStateOf(false) }
 
     var autoSignInAttempted by remember { mutableStateOf(false) }
     LaunchedEffect(onboardingDone, currentUser) {
@@ -109,6 +130,7 @@ fun JarvisRoot(container: AppContainer) {
             color = MaterialTheme.colorScheme.background
         ) {
             when {
+                !splashDone -> SplashScreen(onFinished = { splashDone = true })
                 onboardingDone == null -> Box(Modifier.fillMaxSize())
                 onboardingDone == false -> OnboardingScreen(
                     onFinish = {
@@ -130,7 +152,9 @@ fun JarvisRoot(container: AppContainer) {
                     key(user.uid) {
                         AuthenticatedShell(
                             currentUserId = user.uid,
-                            container = container
+                            container = container,
+                            wakeLaunchFlow = wakeLaunchFlow,
+                            onWakeHandled = onWakeHandled
                         )
                     }
                 }
@@ -139,14 +163,18 @@ fun JarvisRoot(container: AppContainer) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AuthenticatedShell(
     currentUserId: String,
-    container: AppContainer
+    container: AppContainer,
+    wakeLaunchFlow: StateFlow<WakeLaunchRequest>,
+    onWakeHandled: () -> Unit
 ) {
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route
+    val wakeRequest by wakeLaunchFlow.collectAsStateWithLifecycle()
 
     val factory = remember(currentUserId) {
         object : ViewModelProvider.Factory {
@@ -158,7 +186,11 @@ private fun AuthenticatedShell(
                     preferencesRepository = container.preferencesRepository,
                     chatRepository = container.chatRepository,
                     assistantRepository = container.assistantRepository,
-                    aiService = container.aiService,
+                    llmProvider = container.llmProvider,
+                    automationEngine = container.automationEngine,
+                    localRepository = container.localRepository,
+                    onboardingPreferences = container.onboardingPreferences,
+                    deviceController = container.deviceController,
                     speechOutput = container.speechOutput
                 ) as T
 
@@ -168,7 +200,11 @@ private fun AuthenticatedShell(
                     preferencesRepository = container.preferencesRepository,
                     chatRepository = container.chatRepository,
                     assistantRepository = container.assistantRepository,
-                    aiService = container.aiService,
+                    llmProvider = container.llmProvider,
+                    automationEngine = container.automationEngine,
+                    localRepository = container.localRepository,
+                    onboardingPreferences = container.onboardingPreferences,
+                    deviceController = container.deviceController,
                     speechInput = container.speechInput,
                     speechOutput = container.speechOutput
                 ) as T
@@ -203,6 +239,22 @@ private fun AuthenticatedShell(
     val historyVm: HistoryViewModel = viewModel(key = "history_$currentUserId", factory = factory)
     val settingsVm: SettingsViewModel = viewModel(key = "settings_$currentUserId", factory = factory)
 
+    fun navigateTopTab(route: String) {
+        navController.navigate(route) {
+            popUpTo(MainTab.DASHBOARD.route) { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    LaunchedEffect(wakeRequest.token) {
+        if (wakeRequest.openVoiceHud && wakeRequest.token > 0L) {
+            navigateTopTab(MainTab.VOICE.route)
+            voiceVm.submitTypedOrWakeCommand(wakeRequest.command)
+            onWakeHandled()
+        }
+    }
+
     val showNavigationChrome = currentRoute in MainTab.entries.map { it.route }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -217,13 +269,7 @@ private fun AuthenticatedShell(
                             val label = stringResource(tab.labelRes)
                             NavigationBarItem(
                                 selected = currentRoute == tab.route,
-                                onClick = {
-                                    navController.navigate(tab.route) {
-                                        popUpTo(MainTab.CHAT.route) { saveState = true }
-                                        launchSingleTop = true
-                                        restoreState = true
-                                    }
-                                },
+                                onClick = { navigateTopTab(tab.route) },
                                 icon = { Icon(tab.icon, contentDescription = label) },
                                 label = { Text(label) },
                                 modifier = Modifier.testTag("nav_tab_${tab.route}")
@@ -244,13 +290,7 @@ private fun AuthenticatedShell(
                             val label = stringResource(tab.labelRes)
                             NavigationRailItem(
                                 selected = currentRoute == tab.route,
-                                onClick = {
-                                    navController.navigate(tab.route) {
-                                        popUpTo(MainTab.CHAT.route) { saveState = true }
-                                        launchSingleTop = true
-                                        restoreState = true
-                                    }
-                                },
+                                onClick = { navigateTopTab(tab.route) },
                                 icon = { Icon(tab.icon, contentDescription = label) },
                                 label = { Text(label) },
                                 modifier = Modifier.testTag("nav_rail_${tab.route}")
@@ -261,24 +301,36 @@ private fun AuthenticatedShell(
 
                 NavHost(
                     navController = navController,
-                    startDestination = MainTab.CHAT.route,
+                    startDestination = MainTab.DASHBOARD.route,
                     modifier = Modifier.weight(1f)
                 ) {
-                    composable(MainTab.CHAT.route) {
-                        ChatScreen(
-                            viewModel = chatVm,
-                            onOpenVoiceMode = {
-                                navController.navigate(MainTab.VOICE.route) {
-                                    popUpTo(MainTab.CHAT.route) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            },
-                            onOpenPersonality = { navController.navigate(ROUTE_PERSONALITY) }
+                    composable(MainTab.DASHBOARD.route) {
+                        JarvisDashboardScreen(
+                            deviceController = container.deviceController,
+                            automationEngine = container.automationEngine,
+                            onboardingPreferences = container.onboardingPreferences,
+                            onOpenVoice = { navigateTopTab(MainTab.VOICE.route) },
+                            onOpenChat = { navigateTopTab(MainTab.CHAT.route) },
+                            onOpenTasks = { navController.navigate(ROUTE_TASK_EXECUTION) },
+                            onOpenScreenIntel = { navController.navigate(ROUTE_SCREEN_INTEL) },
+                            onOpenServices = { navController.navigate(ROUTE_SERVICES) },
+                            onOpenSecurity = { navController.navigate(ROUTE_SECURITY) }
                         )
                     }
                     composable(MainTab.VOICE.route) {
-                        VoiceModeScreen(viewModel = voiceVm)
+                        VoiceModeScreen(
+                            viewModel = voiceVm,
+                            onOpenTaskExecution = { navController.navigate(ROUTE_TASK_EXECUTION) }
+                        )
+                    }
+                    composable(MainTab.CHAT.route) {
+                        ChatScreen(
+                            viewModel = chatVm,
+                            onOpenVoiceMode = { navigateTopTab(MainTab.VOICE.route) },
+                            onOpenPersonality = { navController.navigate(ROUTE_PERSONALITY) },
+                            onOpenTaskExecution = { navController.navigate(ROUTE_TASK_EXECUTION) },
+                            onOpenHistory = { navController.navigate(ROUTE_HISTORY) }
+                        )
                     }
                     composable(MainTab.ASSISTANT.route) {
                         AssistantScreen(
@@ -286,31 +338,19 @@ private fun AuthenticatedShell(
                             onAskJarvis = { prompt ->
                                 chatVm.startNewConversation()
                                 chatVm.sendMessage(prompt)
-                                navController.navigate(MainTab.CHAT.route) {
-                                    popUpTo(MainTab.CHAT.route) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            }
-                        )
-                    }
-                    composable(MainTab.HISTORY.route) {
-                        HistoryScreen(
-                            viewModel = historyVm,
-                            onOpenConversation = { convId ->
-                                chatVm.selectConversation(convId)
-                                navController.navigate(MainTab.CHAT.route) {
-                                    popUpTo(MainTab.CHAT.route) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
+                                navigateTopTab(MainTab.CHAT.route)
                             }
                         )
                     }
                     composable(MainTab.SETTINGS.route) {
                         ProfileSettingsScreen(
                             viewModel = settingsVm,
+                            onboardingPreferences = container.onboardingPreferences,
+                            localRepository = container.localRepository,
                             onOpenPersonality = { navController.navigate(ROUTE_PERSONALITY) },
+                            onOpenServices = { navController.navigate(ROUTE_SERVICES) },
+                            onOpenSecurity = { navController.navigate(ROUTE_SECURITY) },
+                            onOpenHistory = { navController.navigate(ROUTE_HISTORY) },
                             onSignedOut = {}
                         )
                     }
@@ -320,8 +360,68 @@ private fun AuthenticatedShell(
                             onBack = { navController.popBackStack() }
                         )
                     }
+                    composable(ROUTE_TASK_EXECUTION) {
+                        TaskExecutionScreen(
+                            automationEngine = container.automationEngine,
+                            localRepository = container.localRepository,
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+                    composable(ROUTE_SCREEN_INTEL) {
+                        ScreenIntelligenceScreen(
+                            llmProvider = container.llmProvider,
+                            onSuggestedAction = { actionPrompt ->
+                                chatVm.startNewConversation()
+                                chatVm.sendMessage(actionPrompt)
+                                navigateTopTab(MainTab.CHAT.route)
+                            },
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+                    composable(ROUTE_SERVICES) {
+                        ConnectedServicesScreen(
+                            container = container,
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+                    composable(ROUTE_SECURITY) {
+                        PermissionsSecurityScreen(
+                            permissionMonitor = container.permissionMonitor,
+                            onboardingPreferences = container.onboardingPreferences,
+                            localRepository = container.localRepository,
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+                    composable(ROUTE_HISTORY) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            TopAppBar(
+                                title = { Text(stringResource(R.string.history_title)) },
+                                navigationIcon = {
+                                    IconButton(
+                                        onClick = { navController.popBackStack() },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("history_back_button")
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Rounded.ArrowBack,
+                                            contentDescription = "Back"
+                                        )
+                                    }
+                                }
+                            )
+                            HistoryScreen(
+                                viewModel = historyVm,
+                                onOpenConversation = { convId ->
+                                    chatVm.selectConversation(convId)
+                                    navigateTopTab(MainTab.CHAT.route)
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 }
+
