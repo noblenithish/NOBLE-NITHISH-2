@@ -67,12 +67,12 @@ jobs:
               fi
               echo "Restored app/google-services.json from GOOGLE_SERVICES_JSON secret."
             else
-              echo "::error::app/google-services.json is missing! Without it, the APK cannot initialize Firebase or open past the error screen."
-              echo "::error::Fix: Add your app/google-services.json content as a GitHub Secret named GOOGLE_SERVICES_JSON (Settings > Secrets and variables > Actions), or add app/google-services.json directly to a private repo."
-              exit 1
+              echo "::warning::app/google-services.json is missing; building APK in on-device Local Mode (add GOOGLE_SERVICES_JSON secret to enable Firebase Auth & Gemini AI)."
             fi
           fi
-          python3 -c "import json; d=json.load(open('app/google-services.json')); pkgs=[c['client_info']['android_client_info']['package_name'] for c in d.get('client',[])]; assert 'com.aistudio.jarvis.kxmpqr' in pkgs, f'Package mismatch: {pkgs}'; print('Verified google-services.json for com.aistudio.jarvis.kxmpqr')"
+          if [ -s app/google-services.json ]; then
+            python3 -c "import json; d=json.load(open('app/google-services.json')); pkgs=[c['client_info']['android_client_info']['package_name'] for c in d.get('client',[])]; assert 'com.aistudio.jarvis.kxmpqr' in pkgs, f'Package mismatch: {pkgs}'; print('Verified google-services.json for com.aistudio.jarvis.kxmpqr')"
+          fi
 
       - name: Build Debug APK
         run: gradle :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace

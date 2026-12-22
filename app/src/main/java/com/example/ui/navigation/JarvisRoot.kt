@@ -99,12 +99,32 @@ fun JarvisRoot(
     }
 
     if (firebaseAuth == null) {
+        val localOnboardingFlow = remember(container) {
+            container.onboardingPreferences.onboardingDone.catch { emit(false) }
+        }
+        val localOnboardingDone by localOnboardingFlow.collectAsStateWithLifecycle(initialValue = null)
+        val localScope = rememberCoroutineScope()
+        var localSplashDone by remember { mutableStateOf(false) }
+
         JarvisTheme(themeMode = AppThemeMode.DARK) {
             Surface(
                 modifier = Modifier.fillMaxSize(),
                 color = MaterialTheme.colorScheme.background
             ) {
-                FirebaseMissingScreen()
+                when {
+                    !localSplashDone -> SplashScreen(onFinished = { localSplashDone = true })
+                    localOnboardingDone == null -> Box(Modifier.fillMaxSize())
+                    localOnboardingDone == false -> OnboardingScreen(
+                        onFinish = {
+                            localScope.launch { container.onboardingPreferences.setOnboardingDone(true) }
+                        }
+                    )
+                    else -> com.example.feature.local.LocalJarvisShell(
+                        container = container,
+                        wakeLaunchFlow = wakeLaunchFlow,
+                        onWakeHandled = onWakeHandled
+                    )
+                }
             }
         }
         return
@@ -186,43 +206,6 @@ fun JarvisRoot(
                         )
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun FirebaseMissingScreen() {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .systemBarsPadding()
-            .padding(24.dp),
-        contentAlignment = androidx.compose.ui.Alignment.Center
-    ) {
-        Card(
-            shape = MaterialTheme.shapes.extraLarge,
-            modifier = Modifier.widthIn(max = 460.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.WarningAmber,
-                    contentDescription = "Configuration warning",
-                    tint = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.size(36.dp)
-                )
-                Text(
-                    text = "Firebase configuration missing",
-                    style = MaterialTheme.typography.headlineSmall
-                )
-                Text(
-                    text = "This build was compiled without a valid app/google-services.json file, so Firebase authentication and AI services cannot start. Include app/google-services.json in your build and reinstall the APK.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
         }
     }

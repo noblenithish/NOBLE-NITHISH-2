@@ -168,6 +168,7 @@ class JarvisSpeechOutputService(
     private val onboardingPreferences: OnboardingPreferences
 ) : SpeechOutputService {
 
+    private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val generationCounter = AtomicLong(0L)
 
@@ -185,7 +186,7 @@ class JarvisSpeechOutputService(
 
     init {
         tts = runCatching {
-            TextToSpeech(context.applicationContext) { status ->
+            TextToSpeech(appContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     configureJarvisFallbackVoice()
                     isLocalTtsReady = true
@@ -211,7 +212,8 @@ class JarvisSpeechOutputService(
             var completedNaturally = false
             try {
                 val profile = onboardingPreferences.voiceProfile.first()
-                if (profile != JarvisVoiceProfile.OFFLINE_DEVICE) {
+                val firebaseReady = com.google.firebase.FirebaseApp.getApps(appContext).isNotEmpty()
+                if (firebaseReady && profile != JarvisVoiceProfile.OFFLINE_DEVICE) {
                     val aiSucceeded = tryGeminiSpeechWithRetry(
                         cleanText = clean,
                         profile = profile,
