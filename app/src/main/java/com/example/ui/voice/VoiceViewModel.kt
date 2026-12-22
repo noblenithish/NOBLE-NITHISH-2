@@ -3,7 +3,9 @@ package com.example.ui.voice
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.core.accessibility.JarvisAccessibilityBridge
 import com.example.core.ai.LlmProvider
+import com.example.core.ai.LocalDeviceCommandRouter
 import com.example.core.ai.PlannerRequestContext
 import com.example.core.automation.AutomationEngine
 import com.example.core.database.JarvisLocalRepository
@@ -148,10 +150,21 @@ class VoiceViewModel(
         }
     }
 
+    fun triggerAutoListen() {
+        viewModelScope.launch {
+            val localSettings = onboardingPreferences.localSettings.first()
+            if (localSettings.privacyKillSwitch) {
+                localError.value = "Privacy Kill-Switch is active. Disable it in Security settings."
+                return@launch
+            }
+            startListening()
+        }
+    }
+
     fun submitTypedOrWakeCommand(command: String) {
         val trimmed = command.trim()
         if (trimmed.isBlank()) {
-            startListening()
+            triggerAutoListen()
             return
         }
         handleSpokenInput(trimmed)
@@ -185,6 +198,37 @@ class VoiceViewModel(
                 ).getOrThrow()
 
                 val prefs = preferencesRepository.getPreferencesOrDefault(userId)
+                val fastPlan = LocalDeviceCommandRouter.tryFastRoute(spokenText)
+                if (fastPlan != null) {
+                    val replyText = fastPlan.spokenReply
+                    lastReply.value = replyText
+                    thinking.value = false
+                    if (fastPlan.steps.isNotEmpty()) {
+                        launch {
+                            val outcomes = automationEngine.executePlan(spokenText, fastPlan.steps)
+                            if (outcomes.isNotEmpty()) {
+                                lastActionSummary.value = outcomes.joinToString("\n")
+                            }
+                        }
+                    }
+                    chatRepository.appendMessage(
+                        userId = userId,
+                        conversationId = convId,
+                        sender = MessageSender.ASSISTANT,
+                        content = replyText,
+                        source = MessageSource.VOICE,
+                        actionBadge = "Instant on-device action"
+                    )
+                    if (prefs.autoSpeakReplies) {
+                        speechOutput.speak(
+                            text = replyText,
+                            pitch = prefs.voicePitch.toFloat(),
+                            rate = prefs.voiceRate.toFloat()
+                        )
+                    }
+                    return@launch
+                }
+
                 val profile = userProfileRepository.observeProfile(userId).catch { emit(null) }.firstOrNull()
                 val openTasks = assistantRepository.observeTasks(userId).catch { emit(emptyList()) }
                     .first().count { !it.isCompleted }
@@ -194,6 +238,9 @@ class VoiceViewModel(
                 val memories = if (localSettings.useLongTermMemory) {
                     localRepository.getEnabledMemories()
                 } else emptyList()
+                val screenSummary = if (JarvisAccessibilityBridge.connected.value) {
+                    JarvisAccessibilityBridge.captureSnapshot(privacyKillSwitchActive = false)?.summaryText.orEmpty()
+                } else ""
 
                 val plan = llmProvider.planAndRespond(
                     prompt = spokenText,
@@ -205,7 +252,8 @@ class VoiceViewModel(
                         openTaskCount = openTasks,
                         upcomingReminderCount = activeReminders,
                         batteryPercent = deviceController.getTelemetry().batteryPercent,
-                        availableActionsCatalog = automationEngine.catalogText()
+                        availableActionsCatalog = automationEngine.catalogText(),
+                        screenContextSummary = screenSummary
                     )
                 )
 

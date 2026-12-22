@@ -78,6 +78,7 @@ fun LocalJarvisShell(
         )
     }
     var lastOutcome by remember { mutableStateOf<String?>(null) }
+    var autoListenNonce by remember { mutableStateOf(0L) }
 
     fun navigateTab(route: String) {
         navController.navigate(route) {
@@ -111,6 +112,8 @@ fun LocalJarvisShell(
             navigateTab(LocalTab.COMMAND.route)
             if (wakeRequest.command.isNotBlank()) {
                 executeLocalCommand(wakeRequest.command)
+            } else if (wakeRequest.autoListen) {
+                autoListenNonce = wakeRequest.token
             }
             onWakeHandled()
         }
@@ -191,6 +194,8 @@ fun LocalJarvisShell(
                                 deviceController = container.deviceController,
                                 automationEngine = container.automationEngine,
                                 onboardingPreferences = container.onboardingPreferences,
+                                permissionMonitor = container.permissionMonitor,
+                                googleWorkspaceOAuth = container.googleWorkspaceOAuth,
                                 onOpenVoice = { navigateTab(LocalTab.COMMAND.route) },
                                 onOpenChat = { navigateTab(LocalTab.COMMAND.route) },
                                 onOpenTasks = { navigateTab(LocalTab.TASKS.route) },
@@ -207,6 +212,7 @@ fun LocalJarvisShell(
                                 container = container,
                                 entries = entries,
                                 lastOutcome = lastOutcome,
+                                autoListenNonce = autoListenNonce,
                                 onSubmit = { text -> executeLocalCommand(text) },
                                 onOpenTasks = { navigateTab(LocalTab.TASKS.route) }
                             )
@@ -229,6 +235,7 @@ fun LocalJarvisShell(
                                 permissionMonitor = container.permissionMonitor,
                                 onboardingPreferences = container.onboardingPreferences,
                                 localRepository = container.localRepository,
+                                automationEngine = container.automationEngine,
                                 onBack = { navigateTab(LocalTab.HOME.route) }
                             )
                         }
@@ -244,6 +251,7 @@ private fun LocalVoiceCommandScreen(
     container: AppContainer,
     entries: List<LocalLogEntry>,
     lastOutcome: String?,
+    autoListenNonce: Long,
     onSubmit: (String) -> Unit,
     onOpenTasks: () -> Unit
 ) {
@@ -265,6 +273,18 @@ private fun LocalVoiceCommandScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) startListening()
+    }
+
+    LaunchedEffect(autoListenNonce) {
+        if (autoListenNonce > 0L) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                startListening()
+            } else {
+                micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
     }
 
     val orbMode = when {

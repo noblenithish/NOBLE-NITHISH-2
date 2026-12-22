@@ -34,7 +34,8 @@ data class PlannerRequestContext(
     val openTaskCount: Int,
     val upcomingReminderCount: Int,
     val batteryPercent: Int?,
-    val availableActionsCatalog: String
+    val availableActionsCatalog: String,
+    val screenContextSummary: String = ""
 )
 
 data class PlannedActionStep(
@@ -84,7 +85,9 @@ class FirebaseGeminiProvider : LlmProvider {
                             "One of: open_app, open_url, create_task, create_reminder, set_alarm, " +
                                 "draft_email, prepare_sms, dial_phone, calendar_event, device_status, " +
                                 "open_settings, read_notifications, screen_intel, search_shopping, " +
-                                "search_movies, get_location"
+                                "search_movies, order_food, get_location, tap_node, type_text, " +
+                                "scroll_screen, global_action, read_screen, gmail_list, gmail_send, " +
+                                "calendar_list, drive_search, contacts_lookup, doc_read, sheet_read"
                         ),
                         "target" to Schema.string("App name, URL, phone number, email recipient, event title, or search query"),
                         "detail" to Schema.string("Extra context such as email body, SMS text, notes, or time hint"),
@@ -305,6 +308,11 @@ class FirebaseGeminiProvider : LlmProvider {
             appendLine("User Name: ${ctx.userName}")
             appendLine("Current Time: $now")
             appendLine("Device Context: ${ctx.openTaskCount} open tasks, ${ctx.upcomingReminderCount} active reminders, battery=${ctx.batteryPercent?.let { "$it%" } ?: "unknown"}.")
+            if (ctx.screenContextSummary.isNotBlank()) {
+                appendLine()
+                appendLine("Live On-Device Screen Context (passwords masked):")
+                appendLine(ctx.screenContextSummary)
+            }
             if (ctx.memories.isNotEmpty()) {
                 appendLine("Long-Term User Memory:")
                 ctx.memories.forEach { m -> appendLine("- ${m.label}: ${m.value}") }
@@ -319,8 +327,9 @@ class FirebaseGeminiProvider : LlmProvider {
             appendLine("Rules:")
             appendLine("1. Return ONLY valid JSON matching the schema.")
             appendLine("2. Never claim an external order, payment, email send, or phone call already succeeded in assistantReply — state that you are preparing it or requesting confirmation.")
-            appendLine("3. For consequential actions (dial_phone, prepare_sms, draft_email, search_shopping, search_movies), set requiresConfirmation = true.")
-            appendLine("4. If the user asks a general question or brainstorming request, return an empty steps array.")
+            appendLine("3. For consequential actions (dial_phone, prepare_sms, draft_email, gmail_send, calendar_event, search_shopping, search_movies, order_food), set requiresConfirmation = true.")
+            appendLine("4. Always pause before final payment, checkout, booking confirmation, sending email/SMS, or deleting data.")
+            appendLine("5. If the user asks a general question or brainstorming request, return an empty steps array.")
         }
     }
 

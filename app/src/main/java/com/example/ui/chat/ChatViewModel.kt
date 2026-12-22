@@ -3,7 +3,9 @@ package com.example.ui.chat
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.core.accessibility.JarvisAccessibilityBridge
 import com.example.core.ai.LlmProvider
+import com.example.core.ai.LocalDeviceCommandRouter
 import com.example.core.ai.PlannerRequestContext
 import com.example.core.automation.AutomationEngine
 import com.example.core.database.JarvisLocalRepository
@@ -173,11 +175,35 @@ class ChatViewModel(
                 ).getOrThrow()
 
                 val prefs = preferencesRepository.getPreferencesOrDefault(userId)
+                val fastPlan = LocalDeviceCommandRouter.tryFastRoute(text)
+                if (fastPlan != null) {
+                    chatRepository.appendMessage(
+                        userId = userId,
+                        conversationId = convId,
+                        sender = MessageSender.ASSISTANT,
+                        content = fastPlan.spokenReply,
+                        source = MessageSource.TEXT,
+                        actionBadge = "Instant on-device action"
+                    )
+                    if (fastPlan.steps.isNotEmpty()) {
+                        launch {
+                            val outcomes = automationEngine.executePlan(text, fastPlan.steps)
+                            if (outcomes.isNotEmpty()) {
+                                lastExecutionNotice.value = outcomes.joinToString(" • ")
+                            }
+                        }
+                    }
+                    return@launch
+                }
+
                 val profile = userProfileRepository.observeProfile(userId).catch { emit(null) }.firstOrNull()
                 val history = chatRepository.getRecentMessages(userId, convId, limit = 10).dropLast(1)
                 val memories = if (localSettings.useLongTermMemory) {
                     localRepository.getEnabledMemories()
                 } else emptyList()
+                val screenSummary = if (JarvisAccessibilityBridge.connected.value) {
+                    JarvisAccessibilityBridge.captureSnapshot(privacyKillSwitchActive = false)?.summaryText.orEmpty()
+                } else ""
 
                 val plan = llmProvider.planAndRespond(
                     prompt = text,
@@ -189,7 +215,8 @@ class ChatViewModel(
                         openTaskCount = openTaskCount.value,
                         upcomingReminderCount = activeReminderCount.value,
                         batteryPercent = deviceController.getTelemetry().batteryPercent,
-                        availableActionsCatalog = automationEngine.catalogText()
+                        availableActionsCatalog = automationEngine.catalogText(),
+                        screenContextSummary = screenSummary
                     )
                 )
 

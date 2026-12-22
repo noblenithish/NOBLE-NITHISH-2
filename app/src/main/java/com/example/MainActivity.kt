@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 data class WakeLaunchRequest(
     val openVoiceHud: Boolean = false,
+    val autoListen: Boolean = false,
     val command: String = "",
     val token: Long = 0L
 )
@@ -46,14 +47,23 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleWakeIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_OPEN_VOICE_HUD, false) == true) {
+        if (intent == null) return
+        val action = intent.action
+        val isAssistLaunch = action == Intent.ACTION_ASSIST ||
+            action == Intent.ACTION_VOICE_COMMAND ||
+            action == Intent.ACTION_SEARCH_LONG_PRESS
+        val isExplicitWake = intent.getBooleanExtra(EXTRA_OPEN_VOICE_HUD, false)
+        if (isAssistLaunch || isExplicitWake) {
             val cmd = intent.getStringExtra(EXTRA_WAKE_COMMAND).orEmpty()
+            val autoListen = intent.getBooleanExtra(EXTRA_AUTO_LISTEN, isAssistLaunch)
             _wakeLaunch.value = WakeLaunchRequest(
                 openVoiceHud = true,
+                autoListen = autoListen,
                 command = cmd,
                 token = System.currentTimeMillis()
             )
             intent.removeExtra(EXTRA_OPEN_VOICE_HUD)
+            intent.removeExtra(EXTRA_AUTO_LISTEN)
             intent.removeExtra(EXTRA_WAKE_COMMAND)
         }
     }
@@ -67,6 +77,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_OPEN_VOICE_HUD = "extra_open_voice_hud"
+        const val EXTRA_AUTO_LISTEN = "extra_auto_listen"
         const val EXTRA_WAKE_COMMAND = "extra_wake_command"
     }
 }

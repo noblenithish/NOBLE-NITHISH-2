@@ -23,6 +23,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.core.accessibility.JarvisAccessibilityBridge
+import com.example.core.automation.AutomationEngine
 import com.example.core.database.JarvisLocalRepository
 import com.example.core.security.PermissionMonitor
 import com.example.core.voice.JarvisVoiceController
@@ -38,6 +40,7 @@ fun PermissionsSecurityScreen(
     permissionMonitor: PermissionMonitor,
     onboardingPreferences: OnboardingPreferences,
     localRepository: JarvisLocalRepository,
+    automationEngine: AutomationEngine,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -53,6 +56,7 @@ fun PermissionsSecurityScreen(
     val logs by localRepository.executionLogs.collectAsStateWithLifecycle(initialValue = emptyList())
     val notifications by localRepository.capturedNotifications.collectAsStateWithLifecycle(initialValue = emptyList())
     var notice by remember { mutableStateOf<String?>(null) }
+    var showAccessibilityDisclosure by remember { mutableStateOf(false) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -68,6 +72,36 @@ fun PermissionsSecurityScreen(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         snapshot = permissionMonitor.snapshot()
+    }
+
+    if (showAccessibilityDisclosure) {
+        AlertDialog(
+            onDismissRequest = { showAccessibilityDisclosure = false },
+            icon = { Icon(Icons.Rounded.AccessibilityNew, contentDescription = null) },
+            title = { Text("Accessibility Screen Agent Disclosure") },
+            text = {
+                Text(
+                    "Enabling JARVIS Screen Agent allows JARVIS to inspect visible UI labels on demand " +
+                        "(password fields are always masked) and perform taps, scrolls, or text entry for your spoken commands. " +
+                        "Payments, orders, bookings, sends, and deletes always pause for explicit confirmation."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showAccessibilityDisclosure = false
+                        permissionMonitor.openAccessibilitySettings()
+                    },
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) { Text("Open Accessibility Settings") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showAccessibilityDisclosure = false },
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) { Text("Cancel") }
+            }
+        )
     }
 
     Scaffold(
@@ -136,6 +170,9 @@ fun PermissionsSecurityScreen(
                                 onboardingPreferences.setPrivacyKillSwitch(locked)
                                 if (locked) {
                                     JarvisVoiceController.stopService(context)
+                                    automationEngine.cancelAll()
+                                    JarvisAccessibilityBridge.clearSnapshot()
+                                    notice = "Kill-Switch engaged: voice, screen reading, and active runs stopped."
                                 }
                             }
                         },
@@ -187,6 +224,16 @@ fun PermissionsSecurityScreen(
                 onAction = {
                     if (snapshot.phoneCallGranted) permissionMonitor.openAppDetailsSettings()
                     else permLauncher.launch(arrayOf(Manifest.permission.CALL_PHONE))
+                }
+            )
+            PermissionRow(
+                title = "Accessibility Screen Agent",
+                subtitle = "Opt-in UI reading & automation (pauses before pay/send/delete)",
+                granted = snapshot.accessibilityEnabled,
+                actionLabel = if (snapshot.accessibilityEnabled) "Settings" else "Enable",
+                onAction = {
+                    if (snapshot.accessibilityEnabled) permissionMonitor.openAccessibilitySettings()
+                    else showAccessibilityDisclosure = true
                 }
             )
             PermissionRow(

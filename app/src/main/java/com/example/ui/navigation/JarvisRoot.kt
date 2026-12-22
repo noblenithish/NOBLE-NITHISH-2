@@ -298,7 +298,11 @@ private fun AuthenticatedShell(
     LaunchedEffect(wakeRequest.token) {
         if (wakeRequest.openVoiceHud && wakeRequest.token > 0L) {
             navigateTopTab(MainTab.VOICE.route)
-            voiceVm.submitTypedOrWakeCommand(wakeRequest.command)
+            if (wakeRequest.command.isNotBlank()) {
+                voiceVm.submitTypedOrWakeCommand(wakeRequest.command)
+            } else if (wakeRequest.autoListen) {
+                voiceVm.triggerAutoListen()
+            }
             onWakeHandled()
         }
     }
@@ -357,6 +361,8 @@ private fun AuthenticatedShell(
                             deviceController = container.deviceController,
                             automationEngine = container.automationEngine,
                             onboardingPreferences = container.onboardingPreferences,
+                            permissionMonitor = container.permissionMonitor,
+                            googleWorkspaceOAuth = container.googleWorkspaceOAuth,
                             onOpenVoice = { navigateTopTab(MainTab.VOICE.route) },
                             onOpenChat = { navigateTopTab(MainTab.CHAT.route) },
                             onOpenTasks = { navController.navigate(ROUTE_TASK_EXECUTION) },
@@ -437,6 +443,7 @@ private fun AuthenticatedShell(
                             permissionMonitor = container.permissionMonitor,
                             onboardingPreferences = container.onboardingPreferences,
                             localRepository = container.localRepository,
+                            automationEngine = container.automationEngine,
                             onBack = { navController.popBackStack() }
                         )
                     }

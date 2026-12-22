@@ -30,4 +30,7 @@
     <string name="voice_service_channel_name">JARVIS Wake-Word Listening</string>
     <string name="screen_capture_channel_name">JARVIS Screen Analysis</string>
     <string name="action_stop_listening">Stop Listening</string>
+    <string name="qs_tile_label">JARVIS</string>
+    <string name="accessibility_service_label">JARVIS Screen Agent</string>
+    <string name="accessibility_service_description">Opt-in screen awareness and guided UI navigation (taps, scrolls, typing) for spoken JARVIS commands. Password fields are always masked, and final pay or send actions require your approval.</string>
 </resources>

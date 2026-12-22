@@ -2,10 +2,12 @@ package com.example.di
 
 import android.content.Context
 import com.example.R
+import com.example.core.accessibility.JarvisAccessibilityBridge
 import com.example.core.ai.FirebaseGeminiProvider
 import com.example.core.ai.FirebaseJarvisAiService
 import com.example.core.ai.JarvisAiService
 import com.example.core.ai.LlmProvider
+import kotlinx.coroutines.flow.first
 import com.example.core.automation.ActionExecutor
 import com.example.core.automation.ActionRegistry
 import com.example.core.automation.ActionResult
@@ -50,6 +52,9 @@ import com.example.integration.services.DeepLinkShoppingIntegration
 import com.example.integration.services.GmailIntegration
 import com.example.integration.services.ServiceIntegrationDescriptor
 import com.example.integration.services.ShoppingIntegration
+import com.example.integration.oauth.GoogleWorkspaceApiClient
+import com.example.integration.oauth.GoogleWorkspaceOAuthManager
+import com.example.integration.oauth.WorkspaceService
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
@@ -85,6 +90,9 @@ class AppContainer(context: Context) {
     val deviceController: AndroidDeviceController by lazy { DefaultAndroidDeviceController(appContext) }
     val voiceServiceController: VoiceServiceController = JarvisVoiceController
     val screenIntelligenceController: ScreenIntelligenceController = ScreenCaptureBridge
+    val accessibilityBridge: JarvisAccessibilityBridge = JarvisAccessibilityBridge
+    val googleWorkspaceOAuth: GoogleWorkspaceOAuthManager by lazy { GoogleWorkspaceOAuthManager() }
+    val workspaceApi: GoogleWorkspaceApiClient by lazy { GoogleWorkspaceApiClient() }
 
     val gmailIntegration: GmailIntegration by lazy { AndroidGmailIntegration(appContext) }
     val calendarIntegration: CalendarIntegration by lazy { AndroidCalendarIntegration(appContext) }
@@ -235,14 +243,31 @@ class AppContainer(context: Context) {
         register(
             RegisteredAction(
                 id = "calendar_event",
-                description = "Open Calendar event composer with title, notes, and start time (delayMinutes)",
+                description = "Create a Google Calendar event (if OAuth connected) or open Calendar event composer (delayMinutes)",
+                consequentialByDefault = true,
                 execute = { step ->
                     val startMillis = System.currentTimeMillis() + step.delayMinutes.coerceAtLeast(60) * 60_000L
-                    calendarIntegration.insertEventDraft(step.target.ifBlank { step.title }, step.detail, startMillis)
-                        .fold(
-                            onSuccess = { ActionResult.Completed(it) },
-                            onFailure = { ActionResult.Failed(it.localizedMessage ?: "Calendar app unavailable.") }
-                        )
+                    val title = step.target.ifBlank { step.title }
+                    val token = googleWorkspaceOAuth.accessTokenFor(WorkspaceService.CALENDAR)
+                    if (!token.isNullOrBlank()) {
+                        workspaceApi.createCalendarEvent(token, title, step.detail, startMillis)
+                            .fold(
+                                onSuccess = { ActionResult.Completed(it) },
+                                onFailure = {
+                                    calendarIntegration.insertEventDraft(title, step.detail, startMillis)
+                                        .fold(
+                                            onSuccess = { msg -> ActionResult.Completed("$msg (OAuth unavailable, opened draft)") },
+                                            onFailure = { err -> ActionResult.Failed(err.localizedMessage ?: "Calendar failed.") }
+                                        )
+                                }
+                            )
+                    } else {
+                        calendarIntegration.insertEventDraft(title, step.detail, startMillis)
+                            .fold(
+                                onSuccess = { ActionResult.Completed(it) },
+                                onFailure = { ActionResult.Failed(it.localizedMessage ?: "Calendar app unavailable.") }
+                            )
+                    }
                 }
             )
         )
@@ -340,6 +365,275 @@ class AppContainer(context: Context) {
                             onSuccess = { ActionResult.Completed(it) },
                             onFailure = { ActionResult.Failed(it.localizedMessage ?: "Location unavailable.") }
                         )
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "tap_node",
+                description = "Tap an on-screen UI element by visible text, description, or node index (pauses on pay/send/checkout/delete)",
+                validatePermission = {
+                    if (permissionMonitor.isAccessibilityServiceEnabled()) null
+                    else "Enable JARVIS Accessibility Agent in Security settings first."
+                },
+                execute = { step ->
+                    val killSwitch = onboardingPreferences.localSettings.first().privacyKillSwitch
+                    accessibilityBridge.clickNode(
+                        query = step.target.ifBlank { step.detail },
+                        allowSensitive = step.requiresConfirmation,
+                        privacyKillSwitchActive = killSwitch
+                    ).fold(
+                        onSuccess = { ActionResult.Completed(it) },
+                        onFailure = { ActionResult.Failed(it.localizedMessage ?: "Tap failed.") }
+                    )
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "type_text",
+                description = "Type text into the focused or matching input field (refuses password fields)",
+                validatePermission = {
+                    if (permissionMonitor.isAccessibilityServiceEnabled()) null
+                    else "Enable JARVIS Accessibility Agent in Security settings first."
+                },
+                execute = { step ->
+                    val killSwitch = onboardingPreferences.localSettings.first().privacyKillSwitch
+                    accessibilityBridge.typeText(
+                        targetQuery = step.target,
+                        text = step.detail.ifBlank { step.target },
+                        privacyKillSwitchActive = killSwitch
+                    ).fold(
+                        onSuccess = { ActionResult.Completed(it) },
+                        onFailure = { ActionResult.Failed(it.localizedMessage ?: "Text input failed.") }
+                    )
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "scroll_screen",
+                description = "Scroll the current screen up or down",
+                validatePermission = {
+                    if (permissionMonitor.isAccessibilityServiceEnabled()) null
+                    else "Enable JARVIS Accessibility Agent in Security settings first."
+                },
+                execute = { step ->
+                    val killSwitch = onboardingPreferences.localSettings.first().privacyKillSwitch
+                    accessibilityBridge.scroll(
+                        direction = step.target.ifBlank { "down" },
+                        privacyKillSwitchActive = killSwitch
+                    ).fold(
+                        onSuccess = { ActionResult.Completed(it) },
+                        onFailure = { ActionResult.Failed(it.localizedMessage ?: "Scroll failed.") }
+                    )
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "global_action",
+                description = "Run Android system navigation action (back, home, recents, notifications, quick_settings)",
+                validatePermission = {
+                    if (permissionMonitor.isAccessibilityServiceEnabled()) null
+                    else "Enable JARVIS Accessibility Agent in Security settings first."
+                },
+                execute = { step ->
+                    val killSwitch = onboardingPreferences.localSettings.first().privacyKillSwitch
+                    accessibilityBridge.performGlobal(
+                        actionName = step.target.ifBlank { step.title },
+                        privacyKillSwitchActive = killSwitch
+                    ).fold(
+                        onSuccess = { ActionResult.Completed(it) },
+                        onFailure = { ActionResult.Failed(it.localizedMessage ?: "System navigation failed.") }
+                    )
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "read_screen",
+                description = "Read sanitized visible text and buttons on the active screen (passwords masked)",
+                validatePermission = {
+                    if (permissionMonitor.isAccessibilityServiceEnabled()) null
+                    else "Enable JARVIS Accessibility Agent in Security settings first."
+                },
+                execute = {
+                    val killSwitch = onboardingPreferences.localSettings.first().privacyKillSwitch
+                    accessibilityBridge.readScreenSummary(privacyKillSwitchActive = killSwitch).fold(
+                        onSuccess = { ActionResult.Completed(it) },
+                        onFailure = { ActionResult.Failed(it.localizedMessage ?: "Unable to read screen.") }
+                    )
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "order_food",
+                description = "Launch an installed food delivery app or search restaurants in browser (stops before checkout)",
+                consequentialByDefault = true,
+                execute = { step ->
+                    val query = step.target.ifBlank { step.detail }.ifBlank { "restaurants near me" }
+                    val foodApps = listOf("Swiggy", "Zomato", "Uber Eats", "DoorDash")
+                    val launched = foodApps.firstNotNullOfOrNull { app ->
+                        deviceController.launchApp(app).getOrNull()
+                    }
+                    if (launched != null) {
+                        ActionResult.Completed("$launched for \"$query\". Stopping before checkout for your confirmation.")
+                    } else {
+                        val url = "https://www.google.com/search?q=" + java.net.URLEncoder.encode("order food $query", "UTF-8")
+                        deviceController.openWebsite(url).fold(
+                            onSuccess = { ActionResult.Completed("$it — stopping before checkout.") },
+                            onFailure = { ActionResult.Failed(it.localizedMessage ?: "Food search failed.") }
+                        )
+                    }
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "gmail_list",
+                description = "List recent Gmail message subjects and senders via Google OAuth",
+                validatePermission = {
+                    if (googleWorkspaceOAuth.accessTokenFor(WorkspaceService.GMAIL) != null) null
+                    else "Connect Gmail in Connected Services first."
+                },
+                execute = {
+                    val token = googleWorkspaceOAuth.accessTokenFor(WorkspaceService.GMAIL)
+                        ?: return@RegisteredAction ActionResult.NeedsPermission("Connect Gmail in Connected Services.")
+                    workspaceApi.listRecentGmail(token).fold(
+                        onSuccess = {
+                            googleWorkspaceOAuth.updateSyncSummary(WorkspaceService.GMAIL, it)
+                            ActionResult.Completed(it)
+                        },
+                        onFailure = { ActionResult.Failed(it.localizedMessage ?: "Gmail fetch failed.") }
+                    )
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "gmail_send",
+                description = "Send an email via Gmail OAuth after explicit confirmation (falls back to draft intent if unconnected)",
+                consequentialByDefault = true,
+                execute = { step ->
+                    val token = googleWorkspaceOAuth.accessTokenFor(WorkspaceService.GMAIL)
+                    if (!token.isNullOrBlank()) {
+                        workspaceApi.sendGmail(token, step.target, step.title, step.detail).fold(
+                            onSuccess = { ActionResult.Completed(it) },
+                            onFailure = { ActionResult.Failed(it.localizedMessage ?: "Failed to send Gmail.") }
+                        )
+                    } else {
+                        gmailIntegration.draftEmail(step.target, step.title, step.detail).fold(
+                            onSuccess = { ActionResult.Completed("$it (Connect Gmail OAuth for direct send)") },
+                            onFailure = { ActionResult.Failed(it.localizedMessage ?: "Email draft unavailable.") }
+                        )
+                    }
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "calendar_list",
+                description = "List upcoming Google Calendar events via Google OAuth",
+                validatePermission = {
+                    if (googleWorkspaceOAuth.accessTokenFor(WorkspaceService.CALENDAR) != null) null
+                    else "Connect Google Calendar in Connected Services first."
+                },
+                execute = {
+                    val token = googleWorkspaceOAuth.accessTokenFor(WorkspaceService.CALENDAR)
+                        ?: return@RegisteredAction ActionResult.NeedsPermission("Connect Calendar in Connected Services.")
+                    workspaceApi.listUpcomingCalendarEvents(token).fold(
+                        onSuccess = {
+                            googleWorkspaceOAuth.updateSyncSummary(WorkspaceService.CALENDAR, it)
+                            ActionResult.Completed(it)
+                        },
+                        onFailure = { ActionResult.Failed(it.localizedMessage ?: "Calendar fetch failed.") }
+                    )
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "drive_search",
+                description = "Search Google Drive files by name via Google OAuth",
+                validatePermission = {
+                    if (googleWorkspaceOAuth.accessTokenFor(WorkspaceService.DRIVE) != null) null
+                    else "Connect Google Drive in Connected Services first."
+                },
+                execute = { step ->
+                    val token = googleWorkspaceOAuth.accessTokenFor(WorkspaceService.DRIVE)
+                        ?: return@RegisteredAction ActionResult.NeedsPermission("Connect Drive in Connected Services.")
+                    workspaceApi.searchDriveFiles(token, step.target.ifBlank { step.detail }).fold(
+                        onSuccess = {
+                            googleWorkspaceOAuth.updateSyncSummary(WorkspaceService.DRIVE, it)
+                            ActionResult.Completed(it)
+                        },
+                        onFailure = { ActionResult.Failed(it.localizedMessage ?: "Drive search failed.") }
+                    )
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "contacts_lookup",
+                description = "Search Google Contacts for email or phone via Google OAuth",
+                validatePermission = {
+                    if (googleWorkspaceOAuth.accessTokenFor(WorkspaceService.CONTACTS) != null) null
+                    else "Connect Google Contacts in Connected Services first."
+                },
+                execute = { step ->
+                    val token = googleWorkspaceOAuth.accessTokenFor(WorkspaceService.CONTACTS)
+                        ?: return@RegisteredAction ActionResult.NeedsPermission("Connect Contacts in Connected Services.")
+                    workspaceApi.searchContacts(token, step.target.ifBlank { step.detail }).fold(
+                        onSuccess = {
+                            googleWorkspaceOAuth.updateSyncSummary(WorkspaceService.CONTACTS, it)
+                            ActionResult.Completed(it)
+                        },
+                        onFailure = { ActionResult.Failed(it.localizedMessage ?: "Contacts lookup failed.") }
+                    )
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "doc_read",
+                description = "Read content from a Google Doc ID or link via Google OAuth",
+                validatePermission = {
+                    if (googleWorkspaceOAuth.accessTokenFor(WorkspaceService.DOCS) != null) null
+                    else "Connect Google Docs in Connected Services first."
+                },
+                execute = { step ->
+                    val token = googleWorkspaceOAuth.accessTokenFor(WorkspaceService.DOCS)
+                        ?: return@RegisteredAction ActionResult.NeedsPermission("Connect Docs in Connected Services.")
+                    workspaceApi.readGoogleDoc(token, step.target.ifBlank { step.detail }).fold(
+                        onSuccess = {
+                            googleWorkspaceOAuth.updateSyncSummary(WorkspaceService.DOCS, it)
+                            ActionResult.Completed(it)
+                        },
+                        onFailure = { ActionResult.Failed(it.localizedMessage ?: "Docs read failed.") }
+                    )
+                }
+            )
+        )
+        register(
+            RegisteredAction(
+                id = "sheet_read",
+                description = "Read rows from a Google Sheet ID or link via Google OAuth",
+                validatePermission = {
+                    if (googleWorkspaceOAuth.accessTokenFor(WorkspaceService.SHEETS) != null) null
+                    else "Connect Google Sheets in Connected Services first."
+                },
+                execute = { step ->
+                    val token = googleWorkspaceOAuth.accessTokenFor(WorkspaceService.SHEETS)
+                        ?: return@RegisteredAction ActionResult.NeedsPermission("Connect Sheets in Connected Services.")
+                    workspaceApi.readGoogleSheet(token, step.target.ifBlank { step.detail }).fold(
+                        onSuccess = {
+                            googleWorkspaceOAuth.updateSyncSummary(WorkspaceService.SHEETS, it)
+                            ActionResult.Completed(it)
+                        },
+                        onFailure = { ActionResult.Failed(it.localizedMessage ?: "Sheets read failed.") }
+                    )
                 }
             )
         )

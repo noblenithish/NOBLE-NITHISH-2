@@ -1,5 +1,11 @@
 package com.example.feature.services
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -10,13 +16,19 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.di.AppContainer
 import com.example.feature.common.HudStatusPill
+import com.example.integration.oauth.OAuthAuthorizeOutcome
+import com.example.integration.oauth.WorkspaceConnectionStatus
+import com.example.integration.oauth.WorkspaceService
 import com.example.integration.services.IntegrationStatus
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -24,8 +36,93 @@ fun ConnectedServicesScreen(
     container: AppContainer,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val oauthManager = container.googleWorkspaceOAuth
+    val oauthStates by oauthManager.states.collectAsStateWithLifecycle()
     val descriptors = remember { container.serviceDescriptors() }
+
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var pendingServices by remember { mutableStateOf<List<WorkspaceService>>(emptyList()) }
+    var busyService by remember { mutableStateOf<String?>(null) }
+
+    val consentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        val targets = pendingServices
+        pendingServices = emptyList()
+        if (activityResult.resultCode == Activity.RESULT_OK && targets.isNotEmpty()) {
+            val res = oauthManager.handleResolutionIntent(context, targets, activityResult.data)
+            statusMessage = res.fold(
+                onSuccess = {
+                    val names = targets.joinToString(", ") { it.displayName }
+                    "Connected Google OAuth for $names."
+                },
+                onFailure = { it.localizedMessage ?: "Google OAuth consent failed." }
+            )
+        } else {
+            statusMessage = "Google OAuth consent was canceled."
+        }
+    }
+
+    fun startAuthorize(services: List<WorkspaceService>) {
+        scope.launch {
+            busyService = if (services.size > 1) "all" else services.firstOrNull()?.name
+            val outcomeResult = if (services.size > 1) {
+                oauthManager.authorizeAll(context)
+            } else {
+                oauthManager.authorizeService(context, services.first())
+            }
+            busyService = null
+            outcomeResult.fold(
+                onSuccess = { outcome ->
+                    when (outcome) {
+                        is OAuthAuthorizeOutcome.Authorized -> {
+                            statusMessage = "Connected ${services.joinToString(", ") { it.displayName }}."
+                        }
+                        is OAuthAuthorizeOutcome.NeedsResolution -> {
+                            pendingServices = services
+                            consentLauncher.launch(
+                                IntentSenderRequest.Builder(outcome.pendingIntent.intentSender).build()
+                            )
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    statusMessage = err.localizedMessage ?: "Unable to start Google OAuth flow."
+                }
+            )
+        }
+    }
+
+    fun runLiveSync(service: WorkspaceService) {
+        val token = oauthManager.accessTokenFor(service)
+        if (token.isNullOrBlank()) {
+            startAuthorize(listOf(service))
+            return
+        }
+        scope.launch {
+            busyService = "sync_${service.name}"
+            val result = when (service) {
+                WorkspaceService.GMAIL -> container.workspaceApi.listRecentGmail(token)
+                WorkspaceService.CALENDAR -> container.workspaceApi.listUpcomingCalendarEvents(token)
+                WorkspaceService.DRIVE -> container.workspaceApi.searchDriveFiles(token, "")
+                WorkspaceService.CONTACTS -> container.workspaceApi.searchContacts(token, "")
+                WorkspaceService.DOCS -> Result.success("Google Docs OAuth ready. Ask JARVIS to read any Doc ID or link.")
+                WorkspaceService.SHEETS -> Result.success("Google Sheets OAuth ready. Ask JARVIS to read any Sheet ID or link.")
+            }
+            busyService = null
+            result.fold(
+                onSuccess = { summary ->
+                    oauthManager.updateSyncSummary(service, summary)
+                    statusMessage = "${service.displayName}:\n$summary"
+                },
+                onFailure = { err ->
+                    statusMessage = "${service.displayName} sync failed: ${err.localizedMessage ?: "Error"}"
+                }
+            )
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -48,7 +145,7 @@ fun ConnectedServicesScreen(
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             statusMessage?.let { msg ->
                 Surface(
@@ -60,15 +157,177 @@ fun ConnectedServicesScreen(
                         modifier = Modifier.padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(msg, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                        IconButton(onClick = { statusMessage = null }) {
+                        Text(
+                            msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { statusMessage = null },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
                             Icon(Icons.Rounded.Close, contentDescription = "Dismiss")
                         }
                     }
                 }
             }
 
-            descriptors.forEach { svc ->
+            // Google Workspace OAuth Hub
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Google Workspace OAuth 2.0", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Tokens are kept in memory only and requested via Google Identity Services consent. " +
+                            "Authorize all apps together or connect individually.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { startAuthorize(WorkspaceService.entries) },
+                            enabled = busyService == null,
+                            modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("oauth_connect_all_button")
+                        ) {
+                            Text(if (busyService == "all") "Opening..." else "Connect All")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val act = context.findHostActivity()
+                                if (act != null) {
+                                    scope.launch {
+                                        oauthManager.revokeAll(act)
+                                        statusMessage = "Revoked Google Workspace access tokens."
+                                    }
+                                } else {
+                                    statusMessage = "Unable to resolve Activity for revocation."
+                                }
+                            },
+                            enabled = busyService == null,
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("oauth_revoke_all_button")
+                        ) {
+                            Text("Revoke")
+                        }
+                    }
+                }
+            }
+
+            Text("GOOGLE APPS", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+
+            WorkspaceService.entries.forEach { service ->
+                val state = oauthStates[service]
+                val connected = state?.status == WorkspaceConnectionStatus.CONNECTED
+                val accent = when (state?.status) {
+                    WorkspaceConnectionStatus.CONNECTED -> MaterialTheme.colorScheme.tertiary
+                    WorkspaceConnectionStatus.ERROR -> MaterialTheme.colorScheme.error
+                    else -> MaterialTheme.colorScheme.secondary
+                }
+                val badge = when (state?.status) {
+                    WorkspaceConnectionStatus.CONNECTED -> "Connected"
+                    WorkspaceConnectionStatus.ERROR -> "Error"
+                    else -> "Not Connected"
+                }
+                val icon = when (service) {
+                    WorkspaceService.GMAIL -> Icons.Rounded.Email
+                    WorkspaceService.CALENDAR -> Icons.Rounded.CalendarMonth
+                    WorkspaceService.DRIVE -> Icons.Rounded.FolderOpen
+                    WorkspaceService.CONTACTS -> Icons.Rounded.Contacts
+                    WorkspaceService.DOCS -> Icons.Rounded.Description
+                    WorkspaceService.SHEETS -> Icons.Rounded.TableChart
+                }
+
+                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                Spacer(Modifier.width(10.dp))
+                                Column {
+                                    Text(service.displayName, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        service.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            HudStatusPill(label = badge, accentColor = accent)
+                        }
+
+                        if (!state?.errorMessage.isNullOrBlank()) {
+                            Text(
+                                text = state!!.errorMessage!!,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        } else if (!state?.lastSyncedSummary.isNullOrBlank()) {
+                            Text(
+                                text = state!!.lastSyncedSummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 4
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (connected) {
+                                FilledTonalButton(
+                                    onClick = { runLiveSync(service) },
+                                    enabled = busyService == null,
+                                    modifier = Modifier.weight(1f).minimumInteractiveComponentSize()
+                                ) {
+                                    Text(if (busyService == "sync_${service.name}") "Syncing..." else "Sync / Test")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            oauthManager.clearServiceToken(context, service)
+                                            statusMessage = "Disconnected ${service.displayName} token."
+                                        }
+                                    },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Disconnect")
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { startAuthorize(listOf(service)) },
+                                    enabled = busyService == null,
+                                    modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize()
+                                        .testTag("oauth_connect_${service.name.lowercase()}")
+                                ) {
+                                    Text(if (busyService == service.name) "Authorizing..." else "Connect ${service.displayName}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+            Text("DEVICE & DEEP-LINK INTEGRATIONS", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+
+            descriptors.filter { it.id !in setOf("gmail", "calendar") }.forEach { svc ->
                 val accent = when (svc.status) {
                     IntegrationStatus.ACTIVE -> MaterialTheme.colorScheme.tertiary
                     IntegrationStatus.DEEP_LINK -> MaterialTheme.colorScheme.primary
@@ -76,8 +335,6 @@ fun ConnectedServicesScreen(
                     IntegrationStatus.UNAVAILABLE -> MaterialTheme.colorScheme.error
                 }
                 val icon = when (svc.id) {
-                    "gmail" -> Icons.Rounded.Email
-                    "calendar" -> Icons.Rounded.CalendarMonth
                     "messaging" -> Icons.Rounded.Sms
                     "shopping" -> Icons.Rounded.ShoppingBag
                     "booking" -> Icons.Rounded.LocalMovies
@@ -95,7 +352,7 @@ fun ConnectedServicesScreen(
                                 Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                 Spacer(Modifier.width(10.dp))
                                 Column {
-                                    Text(svc.name, style = MaterialTheme.typography.titleMedium)
+                                    Text(svc.name, style = MaterialTheme.typography.titleSmall)
                                     Text(
                                         svc.category,
                                         style = MaterialTheme.typography.bodySmall,
@@ -105,23 +362,10 @@ fun ConnectedServicesScreen(
                             }
                             HudStatusPill(label = svc.status.label, accentColor = accent)
                         }
-
                         Text(svc.capabilities, style = MaterialTheme.typography.bodySmall)
-                        Text(
-                            svc.activationNote,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
                         OutlinedButton(
                             onClick = {
                                 val res = when (svc.id) {
-                                    "gmail" -> container.gmailIntegration.draftEmail("", "Hello from JARVIS", "")
-                                    "calendar" -> container.calendarIntegration.insertEventDraft(
-                                        "JARVIS Planning Session",
-                                        "Created via Connected Services",
-                                        System.currentTimeMillis() + 3_600_000L
-                                    )
                                     "messaging" -> container.messagingIntegration.prepareMessage("", "Hello from JARVIS")
                                     "shopping" -> container.shoppingIntegration.searchProducts("wireless headphones")
                                     else -> container.bookingIntegration.searchMovies("movies tonight")
@@ -135,8 +379,6 @@ fun ConnectedServicesScreen(
                         ) {
                             Text(
                                 when (svc.id) {
-                                    "gmail" -> "Test Email Draft Intent"
-                                    "calendar" -> "Test Calendar Event Intent"
                                     "messaging" -> "Test SMS Composer Intent"
                                     "shopping" -> "Open Shopping Search"
                                     else -> "Open Movie Showtimes Search"
@@ -146,26 +388,12 @@ fun ConnectedServicesScreen(
                     }
                 }
             }
-
-            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Messaging Interface", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "SMS preparation uses Android's secure smsto: Intent after explicit confirmation. Additional chat app connectors can register directly into the ActionRegistry.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            statusMessage = container.deviceController.prepareSms("", "Hello from JARVIS")
-                                .fold(onSuccess = { it }, onFailure = { it.localizedMessage ?: "SMS app unavailable." })
-                        },
-                        modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize()
-                    ) {
-                        Text("Open SMS Composer")
-                    }
-                }
-            }
         }
     }
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
 }

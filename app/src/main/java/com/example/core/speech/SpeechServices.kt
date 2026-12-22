@@ -70,6 +70,7 @@ interface SpeechOutputService {
 class AndroidSpeechInputService(private val context: Context) : SpeechInputService {
 
     private var recognizer: SpeechRecognizer? = null
+    private val toneMuter = RecognitionToneMuter(context.applicationContext)
 
     private val _state = MutableStateFlow<SpeechListenState>(SpeechListenState.Idle)
     override val state: StateFlow<SpeechListenState> = _state.asStateFlow()
@@ -90,14 +91,18 @@ class AndroidSpeechInputService(private val context: Context) : SpeechInputServi
         stopListening()
         _partialText.value = ""
         _state.value = SpeechListenState.Listening
+        toneMuter.muteTemporarily(timeoutMs = 1_500L)
 
         recognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     _state.value = SpeechListenState.Listening
+                    toneMuter.restoreSoon(delayMs = 260L)
                 }
 
-                override fun onBeginningOfSpeech() {}
+                override fun onBeginningOfSpeech() {
+                    toneMuter.restore()
+                }
 
                 override fun onRmsChanged(rmsdB: Float) {
                     _rmsLevel.value = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
@@ -105,9 +110,12 @@ class AndroidSpeechInputService(private val context: Context) : SpeechInputServi
 
                 override fun onBufferReceived(buffer: ByteArray?) {}
 
-                override fun onEndOfSpeech() {}
+                override fun onEndOfSpeech() {
+                    toneMuter.muteTemporarily(timeoutMs = 900L)
+                }
 
                 override fun onError(error: Int) {
+                    toneMuter.restoreSoon(delayMs = 280L)
                     _rmsLevel.value = 0f
                     val msg = when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Tap the orb to try again."
@@ -119,6 +127,7 @@ class AndroidSpeechInputService(private val context: Context) : SpeechInputServi
                 }
 
                 override fun onResults(results: Bundle?) {
+                    toneMuter.restoreSoon(delayMs = 280L)
                     _rmsLevel.value = 0f
                     _state.value = SpeechListenState.Idle
                     val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -145,6 +154,7 @@ class AndroidSpeechInputService(private val context: Context) : SpeechInputServi
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
             }
             startListening(intent)
         }
@@ -152,11 +162,15 @@ class AndroidSpeechInputService(private val context: Context) : SpeechInputServi
 
     override fun stopListening() {
         _rmsLevel.value = 0f
+        if (recognizer != null) {
+            toneMuter.muteTemporarily(timeoutMs = 700L)
+        }
         recognizer?.runCatching {
             stopListening()
             destroy()
         }
         recognizer = null
+        toneMuter.restoreSoon(delayMs = 260L)
         if (_state.value is SpeechListenState.Listening) {
             _state.value = SpeechListenState.Idle
         }

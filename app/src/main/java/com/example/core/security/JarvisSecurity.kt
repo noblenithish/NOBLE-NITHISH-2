@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import com.example.core.accessibility.JarvisAccessibilityBridge
+import com.example.core.accessibility.JarvisAccessibilityService
 import com.example.integration.android.JarvisNotificationListenerService
 
 data class PermissionSnapshot(
@@ -17,6 +19,7 @@ data class PermissionSnapshot(
     val locationGranted: Boolean = false,
     val phoneCallGranted: Boolean = false,
     val notificationListenerEnabled: Boolean = false,
+    val accessibilityEnabled: Boolean = false,
     val canStartMicrophoneFgs: Boolean = false
 )
 
@@ -32,12 +35,14 @@ class PermissionMonitor(private val context: Context) {
         val location = hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
         val phoneCall = hasPermission(Manifest.permission.CALL_PHONE)
         val notifListener = isNotificationListenerEnabled()
+        val accessibility = isAccessibilityServiceEnabled()
         return PermissionSnapshot(
             microphoneGranted = mic,
             notificationsGranted = notifications,
             locationGranted = location,
             phoneCallGranted = phoneCall,
             notificationListenerEnabled = notifListener,
+            accessibilityEnabled = accessibility,
             canStartMicrophoneFgs = mic && notifications
         )
     }
@@ -55,6 +60,17 @@ class PermissionMonitor(private val context: Context) {
         return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
     }
 
+    fun isAccessibilityServiceEnabled(): Boolean {
+        if (JarvisAccessibilityBridge.connected.value) return true
+        val expected = ComponentName(context, JarvisAccessibilityService::class.java)
+            .flattenToString()
+        val enabled = Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ).orEmpty()
+        return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+    }
+
     fun openAppDetailsSettings(): Boolean = startSettingsIntent(
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", context.packageName, null)
@@ -63,6 +79,10 @@ class PermissionMonitor(private val context: Context) {
 
     fun openNotificationListenerSettings(): Boolean = startSettingsIntent(
         Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+    )
+
+    fun openAccessibilitySettings(): Boolean = startSettingsIntent(
+        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
     )
 
     fun openNotificationSettings(): Boolean =

@@ -1,10 +1,5 @@
 package com.example.feature.dashboard
 
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -20,16 +15,24 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.accessibility.JarvisAccessibilityBridge
 import com.example.core.automation.AutomationEngine
+import com.example.core.security.PermissionMonitor
+import com.example.core.voice.AssistActivationHelper
 import com.example.core.voice.JarvisVoiceController
-import com.example.core.voice.WakeWordServiceStatus
+import com.example.data.local.JarvisLocalSettings
 import com.example.data.local.OnboardingPreferences
 import com.example.feature.common.HudStatusPill
 import com.example.feature.common.JarvisOrb
 import com.example.feature.common.OrbVisualMode
 import com.example.integration.android.AndroidDeviceController
+import com.example.integration.oauth.GoogleWorkspaceOAuthManager
+import com.example.integration.oauth.WorkspaceConnectionStatus
+import com.google.firebase.FirebaseApp
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -38,6 +41,8 @@ fun JarvisDashboardScreen(
     deviceController: AndroidDeviceController,
     automationEngine: AutomationEngine,
     onboardingPreferences: OnboardingPreferences,
+    permissionMonitor: PermissionMonitor,
+    googleWorkspaceOAuth: GoogleWorkspaceOAuthManager,
     onOpenVoice: () -> Unit,
     onOpenChat: () -> Unit,
     onOpenTasks: () -> Unit,
@@ -46,48 +51,89 @@ fun JarvisDashboardScreen(
     onOpenSecurity: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+
     val localSettings by onboardingPreferences.localSettings.collectAsStateWithLifecycle(
-        initialValue = com.example.data.local.JarvisLocalSettings()
+        initialValue = JarvisLocalSettings()
     )
-    val wakeStatus by JarvisVoiceController.status.collectAsStateWithLifecycle()
-    val wakeRms by JarvisVoiceController.rmsLevel.collectAsStateWithLifecycle()
+    val accessibilityConnected by JarvisAccessibilityBridge.connected.collectAsStateWithLifecycle()
+    val oauthStates by googleWorkspaceOAuth.states.collectAsStateWithLifecycle()
     val pendingConfirmations by automationEngine.pendingConfirmations.collectAsStateWithLifecycle()
     val activeRuns by automationEngine.runs.collectAsStateWithLifecycle()
     val telemetry = remember { deviceController.getTelemetry() }
+    val geminiOnline = remember(context) { FirebaseApp.getApps(context).isNotEmpty() }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (micGranted && !localSettings.privacyKillSwitch) {
-            val started = JarvisVoiceController.startService(context, localSettings.wakeWord)
-            scope.launch { onboardingPreferences.setBackgroundListeningEnabled(started) }
+    var accessibilityEnabled by remember { mutableStateOf(permissionMonitor.isAccessibilityServiceEnabled()) }
+    var activationNotice by remember { mutableStateOf<String?>(null) }
+    var showAccessibilityDisclosure by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                accessibilityEnabled = permissionMonitor.isAccessibilityServiceEnabled()
+            }
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val isWakeListening = wakeStatus is WakeWordServiceStatus.Listening || wakeStatus is WakeWordServiceStatus.Triggered
+    val isAgentReady = accessibilityConnected || accessibilityEnabled
+    val connectedWorkspaceCount = oauthStates.values.count { it.status == WorkspaceConnectionStatus.CONNECTED }
+
     val orbMode = when {
         localSettings.privacyKillSwitch -> OrbVisualMode.ERROR
-        wakeStatus is WakeWordServiceStatus.Listening -> OrbVisualMode.LISTENING
-        wakeStatus is WakeWordServiceStatus.Triggered -> OrbVisualMode.THINKING
-        wakeStatus is WakeWordServiceStatus.Error -> OrbVisualMode.ERROR
+        pendingConfirmations.isNotEmpty() -> OrbVisualMode.THINKING
         else -> OrbVisualMode.IDLE
     }
 
     val statusText = when {
         localSettings.privacyKillSwitch -> "PRIVACY LOCK ACTIVE"
-        wakeStatus is WakeWordServiceStatus.Listening -> "LISTENING FOR \"${localSettings.wakeWord}\""
-        wakeStatus is WakeWordServiceStatus.Triggered -> "WAKE DETECTED"
-        wakeStatus is WakeWordServiceStatus.Error -> "MIC SERVICE STOPPED"
-        else -> "STANDBY • TAP TO ACTIVATE"
+        pendingConfirmations.isNotEmpty() -> "AWAITING CONFIRMATION"
+        geminiOnline -> "GEMINI ONLINE • READY"
+        else -> "ON-DEVICE MODE"
     }
 
     val statusColor = when {
-        localSettings.privacyKillSwitch || wakeStatus is WakeWordServiceStatus.Error -> MaterialTheme.colorScheme.error
-        isWakeListening -> MaterialTheme.colorScheme.tertiary
+        localSettings.privacyKillSwitch -> MaterialTheme.colorScheme.error
+        pendingConfirmations.isNotEmpty() -> MaterialTheme.colorScheme.secondary
+        geminiOnline -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.primary
+    }
+
+    if (showAccessibilityDisclosure) {
+        AlertDialog(
+            onDismissRequest = { showAccessibilityDisclosure = false },
+            icon = { Icon(Icons.Rounded.AccessibilityNew, contentDescription = null) },
+            title = { Text("Enable Accessibility Agent") },
+            text = {
+                Text(
+                    "JARVIS uses Android's Accessibility Service only when you trigger a command to read visible screen labels " +
+                        "(password fields are always masked) and perform taps, scrolls, or typing. " +
+                        "JARVIS automatically pauses before payments, checkout, bookings, sending emails, or deleting data."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showAccessibilityDisclosure = false
+                        val opened = permissionMonitor.openAccessibilitySettings()
+                        activationNotice = if (opened) {
+                            "Toggle \"JARVIS Screen Agent\" on in Accessibility settings."
+                        } else {
+                            "Unable to open Accessibility settings on this device."
+                        }
+                    },
+                    modifier = Modifier.minimumInteractiveComponentSize().testTag("accessibility_disclosure_confirm")
+                ) { Text("Continue to Settings") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showAccessibilityDisclosure = false },
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) { Text("Cancel") }
+            }
+        )
     }
 
     Box(
@@ -109,7 +155,7 @@ fun JarvisDashboardScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -150,72 +196,137 @@ fun JarvisDashboardScreen(
             HudStatusPill(
                 label = statusText,
                 accentColor = statusColor,
-                icon = if (isWakeListening) Icons.Rounded.GraphicEq else Icons.Rounded.MicOff
+                icon = if (geminiOnline) Icons.Rounded.AutoAwesome else Icons.Rounded.OfflineBolt
             )
+
+            // Live capability pills
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+            ) {
+                AssistChip(
+                    onClick = { if (!isAgentReady) showAccessibilityDisclosure = true else onOpenSecurity() },
+                    label = { Text(if (isAgentReady) "Agent On" else "Agent Off") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.AccessibilityNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = if (isAgentReady) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    modifier = Modifier.minimumInteractiveComponentSize().testTag("dashboard_agent_chip")
+                )
+                AssistChip(
+                    onClick = onOpenServices,
+                    label = { Text("Workspace $connectedWorkspaceCount/6") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudDone,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = if (connectedWorkspaceCount > 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    },
+                    modifier = Modifier.minimumInteractiveComponentSize().testTag("dashboard_workspace_chip")
+                )
+            }
 
             JarvisOrb(
                 mode = orbMode,
-                rmsLevel = wakeRms,
-                size = 216.dp,
+                rmsLevel = 0f,
+                size = 200.dp,
                 icon = Icons.Rounded.Mic,
-                contentDescriptionText = "Open Voice HUD",
+                contentDescriptionText = "Open silent Voice HUD",
                 onClick = onOpenVoice,
                 modifier = Modifier.testTag("dashboard_orb_button")
             )
 
-            // Truthful foreground wake-word toggle
-            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+            activationNotice?.let { notice ->
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            text = "Background Wake-Word (\"${localSettings.wakeWord}\")",
-                            style = MaterialTheme.typography.titleSmall
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = when (val s = wakeStatus) {
-                                is WakeWordServiceStatus.Listening -> "Microphone foreground service running with active notification."
-                                is WakeWordServiceStatus.Error -> s.message
-                                is WakeWordServiceStatus.Triggered -> "Last command: \"${s.command}\""
-                                WakeWordServiceStatus.Stopped -> "Stopped — Android requires foreground notification while listening."
-                            },
+                            text = notice,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f)
                         )
+                        IconButton(
+                            onClick = { activationNotice = null },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Dismiss")
+                        }
                     }
-                    Spacer(Modifier.width(12.dp))
-                    Switch(
-                        checked = isWakeListening,
-                        enabled = !localSettings.privacyKillSwitch,
-                        onCheckedChange = { enable ->
-                            if (!enable) {
-                                JarvisVoiceController.stopService(context)
-                                scope.launch { onboardingPreferences.setBackgroundListeningEnabled(false) }
-                            } else {
-                                val perms = buildList {
-                                    add(Manifest.permission.RECORD_AUDIO)
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                        add(Manifest.permission.POST_NOTIFICATIONS)
-                                    }
-                                }.toTypedArray()
-                                val micOk = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                                    PackageManager.PERMISSION_GRANTED
-                                if (micOk) {
-                                    val started = JarvisVoiceController.startService(context, localSettings.wakeWord)
-                                    scope.launch { onboardingPreferences.setBackgroundListeningEnabled(started) }
-                                } else {
-                                    permissionLauncher.launch(perms)
-                                }
-                            }
-                        },
-                        modifier = Modifier.testTag("wake_word_service_switch")
+                }
+            }
+
+            // Instant Activation Card (replaces buggy always-on mic looping)
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Rounded.Bolt,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Instant Wake Activation", style = MaterialTheme.typography.titleSmall)
+                    }
+                    Text(
+                        "Wake JARVIS instantly without buggy background mic looping or recognition beeps. " +
+                            "Set JARVIS as your Digital Assistant or add the Quick Settings tile.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                val opened = AssistActivationHelper.openDefaultAssistantSettings(context)
+                                activationNotice = if (opened) {
+                                    "Choose JARVIS as your default digital assistant app."
+                                } else {
+                                    "Open Settings > Apps > Default apps > Digital assistant app."
+                                }
+                            },
+                            modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("set_default_assistant_button")
+                        ) {
+                            Text("Assistant", maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                AssistActivationHelper.requestAddQuickSettingsTile(context) { msg ->
+                                    activationNotice = msg
+                                }
+                            },
+                            modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("add_qs_tile_button")
+                        ) {
+                            Text("Quick Tile", maxLines = 1)
+                        }
+                    }
+                    if (!isAgentReady) {
+                        OutlinedButton(
+                            onClick = { showAccessibilityDisclosure = true },
+                            modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("enable_accessibility_button")
+                        ) {
+                            Icon(Icons.Rounded.AccessibilityNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Enable Accessibility Screen Agent")
+                        }
+                    }
                 }
             }
 
@@ -254,7 +365,6 @@ fun JarvisDashboardScreen(
                 }
             }
 
-            // Command Deck Grid (6 real destinations covering the 9-screen architecture)
             Text(
                 text = "COMMAND DECK",
                 style = MaterialTheme.typography.labelMedium,
@@ -267,14 +377,14 @@ fun JarvisDashboardScreen(
             ) {
                 DashboardTile(
                     title = "Voice HUD",
-                    subtitle = "Continuous talk",
+                    subtitle = "Silent mic start",
                     icon = Icons.Rounded.GraphicEq,
                     onClick = onOpenVoice,
                     modifier = Modifier.weight(1f).testTag("tile_voice")
                 )
                 DashboardTile(
                     title = "Screen Intel",
-                    subtitle = "One-shot OCR & AI",
+                    subtitle = if (isAgentReady) "Tree + Vision" else "One-shot Vision",
                     icon = Icons.Rounded.ScreenshotMonitor,
                     onClick = onOpenScreenIntel,
                     modifier = Modifier.weight(1f).testTag("tile_screen_intel")
@@ -293,7 +403,7 @@ fun JarvisDashboardScreen(
                 )
                 DashboardTile(
                     title = "Services",
-                    subtitle = "Gmail, Cal, Shop",
+                    subtitle = "Google OAuth ($connectedWorkspaceCount/6)",
                     icon = Icons.Rounded.Hub,
                     onClick = onOpenServices,
                     modifier = Modifier.weight(1f).testTag("tile_services")
@@ -305,7 +415,7 @@ fun JarvisDashboardScreen(
             ) {
                 DashboardTile(
                     title = "Security",
-                    subtitle = "Perms & privacy",
+                    subtitle = "Agent & privacy",
                     icon = Icons.Rounded.Shield,
                     onClick = onOpenSecurity,
                     modifier = Modifier.weight(1f).testTag("tile_security")
@@ -325,6 +435,20 @@ fun JarvisDashboardScreen(
                     modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize()
                 ) {
                     Text("Disable Privacy Kill-Switch")
+                }
+            } else if (activeRuns.any { it.isActive }) {
+                OutlinedButton(
+                    onClick = {
+                        JarvisVoiceController.stopService(context)
+                        automationEngine.cancelAll()
+                        JarvisAccessibilityBridge.clearSnapshot()
+                        activationNotice = "Stopped active automation runs."
+                    },
+                    modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize()
+                ) {
+                    Icon(Icons.Rounded.StopCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Stop Active Automation")
                 }
             }
             Spacer(Modifier.height(8.dp))

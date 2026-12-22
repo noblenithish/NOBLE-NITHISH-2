@@ -104,6 +104,12 @@ class AutomationEngine(
         confirmationManager.cancelForRun(runId)
     }
 
+    fun cancelAll() {
+        taskStateTracker.runs.value
+            .filter { it.isActive }
+            .forEach { run -> cancelRun(run.runId) }
+    }
+
     suspend fun executePlan(
         userRequest: String,
         plannedSteps: List<PlannedActionStep>
@@ -170,13 +176,44 @@ class AutomationEngine(
 
             // 3. Execute verified handler and log truthful outcome
             taskStateTracker.updateStep(runId, stepId, StepStatus.RUNNING, "Executing...")
-            val result = actionExecutor.execute(
+            var effectiveResult = actionExecutor.execute(
                 runId = runId,
                 userRequest = userRequest,
                 planned = planned,
                 action = action,
                 requiresConfirmation = mustConfirm
             )
+            if (effectiveResult is ActionResult.Failed &&
+                effectiveResult.reason.startsWith(com.example.core.accessibility.JarvisAccessibilityBridge.SENSITIVE_PREFIX) &&
+                !mustConfirm
+            ) {
+                val promptMsg = effectiveResult.reason.removePrefix(
+                    com.example.core.accessibility.JarvisAccessibilityBridge.SENSITIVE_PREFIX
+                ).trim()
+                taskStateTracker.updateStep(runId, stepId, StepStatus.AWAITING_CONFIRMATION, promptMsg)
+                val approved = confirmationManager.requestConfirmation(
+                    runId,
+                    planned.copy(detail = promptMsg, requiresConfirmation = true)
+                )
+                if (!approved || taskStateTracker.isCancelled(runId)) {
+                    val reason = "Paused & declined before sensitive tap."
+                    taskStateTracker.updateStep(runId, stepId, StepStatus.CANCELLED, reason)
+                    localRepository.logStep(
+                        runId, userRequest, planned.title, planned.actionId, StepStatus.CANCELLED.name, reason, requiresConfirmation = true
+                    )
+                    outcomes.add("${planned.title}: declined")
+                    continue
+                }
+                taskStateTracker.updateStep(runId, stepId, StepStatus.RUNNING, "Confirmed — executing...")
+                effectiveResult = actionExecutor.execute(
+                    runId = runId,
+                    userRequest = userRequest,
+                    planned = planned.copy(requiresConfirmation = true),
+                    action = action,
+                    requiresConfirmation = true
+                )
+            }
+            val result = effectiveResult
 
             when (result) {
                 is ActionResult.Completed -> {
