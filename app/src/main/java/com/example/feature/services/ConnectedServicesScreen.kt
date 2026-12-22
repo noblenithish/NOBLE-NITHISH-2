@@ -43,16 +43,16 @@ fun ConnectedServicesScreen(
     val descriptors = remember { container.serviceDescriptors() }
 
     var statusMessage by remember { mutableStateOf<String?>(null) }
-    var pendingServices by remember { mutableStateOf<List<WorkspaceService>>(emptyList()) }
     var busyService by remember { mutableStateOf<String?>(null) }
+    val hostActivity = remember(context) { context.findHostActivity() }
 
     val consentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { activityResult ->
-        val targets = pendingServices
-        pendingServices = emptyList()
+        val targets = oauthManager.consumePendingServices()
+        val authContext = hostActivity ?: context
         if (activityResult.resultCode == Activity.RESULT_OK && targets.isNotEmpty()) {
-            val res = oauthManager.handleResolutionIntent(context, targets, activityResult.data)
+            val res = oauthManager.handleResolutionIntent(authContext, targets, activityResult.data)
             statusMessage = res.fold(
                 onSuccess = {
                     val names = targets.joinToString(", ") { it.displayName }
@@ -61,17 +61,22 @@ fun ConnectedServicesScreen(
                 onFailure = { it.localizedMessage ?: "Google OAuth consent failed." }
             )
         } else {
-            statusMessage = "Google OAuth consent was canceled."
+            statusMessage = oauthManager.diagnoseAuthorizationFailure(
+                context = authContext,
+                resultCode = activityResult.resultCode,
+                data = activityResult.data
+            )
         }
     }
 
     fun startAuthorize(services: List<WorkspaceService>) {
+        val authContext = hostActivity ?: context
         scope.launch {
             busyService = if (services.size > 1) "all" else services.firstOrNull()?.name
             val outcomeResult = if (services.size > 1) {
-                oauthManager.authorizeAll(context)
+                oauthManager.authorizeAll(authContext)
             } else {
-                oauthManager.authorizeService(context, services.first())
+                oauthManager.authorizeService(authContext, services.first())
             }
             busyService = null
             outcomeResult.fold(
@@ -81,7 +86,7 @@ fun ConnectedServicesScreen(
                             statusMessage = "Connected ${services.joinToString(", ") { it.displayName }}."
                         }
                         is OAuthAuthorizeOutcome.NeedsResolution -> {
-                            pendingServices = services
+                            oauthManager.setPendingServices(services)
                             consentLauncher.launch(
                                 IntentSenderRequest.Builder(outcome.pendingIntent.intentSender).build()
                             )
@@ -174,6 +179,7 @@ fun ConnectedServicesScreen(
             }
 
             // Google Workspace OAuth Hub
+            val diag = remember(context) { com.example.core.firebase.FirebaseDiagnostics.inspect(context) }
             ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -185,6 +191,26 @@ fun ConnectedServicesScreen(
                             "Authorize all apps together or connect individually.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = buildString {
+                            append("Firebase config: ")
+                            append(if (diag.hasGoogleAppId) "bundled (${diag.projectId})" else "MISSING")
+                            append(" • Signing match: ")
+                            append(
+                                when (diag.signingMatchesRegistered) {
+                                    true -> "OK"
+                                    false -> "MISMATCH"
+                                    null -> "unknown"
+                                }
+                            )
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (diag.hasGoogleAppId && diag.signingMatchesRegistered == true) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        }
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),

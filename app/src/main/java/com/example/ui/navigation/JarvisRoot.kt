@@ -90,13 +90,36 @@ fun JarvisRoot(
     onWakeHandled: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val firebaseAuth = remember(context) {
-        if (com.google.firebase.FirebaseApp.getApps(context).isNotEmpty()) {
-            runCatching { Firebase.auth }.getOrNull()
+    val authInit = remember(context) {
+        val appCtx = context.applicationContext
+        var initErr: String? = null
+        var authErr: String? = null
+        val apps = runCatching {
+            val existing = com.google.firebase.FirebaseApp.getApps(appCtx)
+            if (existing.isEmpty()) {
+                com.google.firebase.FirebaseApp.initializeApp(appCtx)
+            }
+            com.google.firebase.FirebaseApp.getApps(appCtx)
+        }.onFailure { err ->
+            initErr = err.localizedMessage ?: err::class.java.simpleName
+        }.getOrDefault(emptyList())
+
+        val auth = if (apps.isNotEmpty()) {
+            runCatching { Firebase.auth }
+                .onFailure { err -> authErr = err.localizedMessage ?: err::class.java.simpleName }
+                .getOrNull()
         } else {
             null
         }
+        val diagnostics = com.example.core.firebase.FirebaseDiagnostics.inspect(
+            context = appCtx,
+            initError = initErr,
+            authError = authErr
+        )
+        auth to diagnostics
     }
+    val firebaseAuth = authInit.first
+    val firebaseDiagnostics = authInit.second
 
     if (firebaseAuth == null) {
         val localOnboardingFlow = remember(container) {
@@ -122,7 +145,8 @@ fun JarvisRoot(
                     else -> com.example.feature.local.LocalJarvisShell(
                         container = container,
                         wakeLaunchFlow = wakeLaunchFlow,
-                        onWakeHandled = onWakeHandled
+                        onWakeHandled = onWakeHandled,
+                        diagnostics = firebaseDiagnostics
                     )
                 }
             }

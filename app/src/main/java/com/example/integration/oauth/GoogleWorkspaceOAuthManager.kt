@@ -4,11 +4,14 @@ import android.app.Activity
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import com.example.core.firebase.FirebaseDiagnostics
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.ClearTokenRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.auth.api.identity.RevokeAccessRequest
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -95,15 +98,56 @@ sealed class OAuthAuthorizeOutcome {
 class GoogleWorkspaceOAuthManager {
 
     private val inMemoryTokens = mutableMapOf<WorkspaceService, String>()
+    private var pendingServices: List<WorkspaceService> = emptyList()
 
     private val _states = MutableStateFlow(
         WorkspaceService.entries.associateWith { WorkspaceConnectionState(service = it) }
     )
     val states: StateFlow<Map<WorkspaceService, WorkspaceConnectionState>> = _states.asStateFlow()
 
+    fun setPendingServices(services: List<WorkspaceService>) {
+        pendingServices = services
+    }
+
+    fun consumePendingServices(): List<WorkspaceService> =
+        pendingServices.also { pendingServices = emptyList() }
+
     fun accessTokenFor(service: WorkspaceService): String? = inMemoryTokens[service]
 
     fun connectedCount(): Int = _states.value.values.count { it.status == WorkspaceConnectionStatus.CONNECTED }
+
+    fun diagnoseAuthorizationFailure(context: Context, resultCode: Int, data: Intent?): String {
+        val intentDetails = if (data != null) {
+            runCatching {
+                Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(data)
+                "Result code $resultCode (no error detail returned)."
+            }.exceptionOrNull()?.let { err ->
+                if (err is ApiException) {
+                    val codeName = CommonStatusCodes.getStatusCodeString(err.statusCode)
+                    "Google Play Services returned $codeName (code ${err.statusCode}): ${err.localizedMessage.orEmpty()}"
+                } else {
+                    err.localizedMessage ?: err::class.java.simpleName
+                }
+            }
+        } else null
+
+        val sha1 = FirebaseDiagnostics.appSigningSha1(context)
+        val shaMismatch = sha1 != null && !sha1.equals(FirebaseDiagnostics.REGISTERED_DEBUG_SHA1, ignoreCase = true)
+
+        return buildString {
+            if (shaMismatch) {
+                append("APK signing SHA-1 mismatch! Installed APK is signed with $sha1, ")
+                append("which does not match the registered OAuth client (${FirebaseDiagnostics.REGISTERED_DEBUG_SHA1}). ")
+                append("Install the APK built directly from AI Studio instead of an unsigned/re-signed GitHub build.")
+            } else {
+                append("Google OAuth did not complete (result=$resultCode). ")
+                if (!intentDetails.isNullOrBlank()) {
+                    append(intentDetails).append(' ')
+                }
+                append("Ensure your Google account is added as a Test User and Gmail, Calendar, Drive, People, Docs, and Sheets APIs are enabled on project gen-lang-client-0143895942.")
+            }
+        }
+    }
 
     suspend fun authorizeService(
         context: Context,
@@ -153,14 +197,18 @@ class GoogleWorkspaceOAuthManager {
         targetServices: List<WorkspaceService>,
         data: Intent?
     ): Result<String> = runCatching {
-        if (data == null) throw IllegalStateException("Authorization canceled.")
+        if (data == null) throw IllegalStateException("Authorization returned no result data.")
         val result = Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(data)
         val token = result.accessToken
             ?: throw IllegalStateException("No access token returned from Google consent.")
         targetServices.forEach { storeAuthorizedToken(it, token) }
         token
     }.onFailure { err ->
-        val msg = err.localizedMessage ?: "Consent canceled or failed."
+        val msg = if (err is ApiException) {
+            "Google OAuth ${CommonStatusCodes.getStatusCodeString(err.statusCode)} (${err.statusCode}): ${err.localizedMessage.orEmpty()}"
+        } else {
+            err.localizedMessage ?: "Consent canceled or failed."
+        }
         targetServices.forEach { markError(it, msg) }
     }
 

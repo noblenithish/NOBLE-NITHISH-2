@@ -62,13 +62,15 @@ private data class LocalLogEntry(
 fun LocalJarvisShell(
     container: AppContainer,
     wakeLaunchFlow: StateFlow<WakeLaunchRequest>,
-    onWakeHandled: () -> Unit
+    onWakeHandled: () -> Unit,
+    diagnostics: com.example.core.firebase.FirebaseDiagnosticReport? = null
 ) {
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route
     val wakeRequest by wakeLaunchFlow.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
     val entries = remember {
         mutableStateListOf(
             LocalLogEntry(
@@ -160,9 +162,30 @@ fun LocalJarvisShell(
                 }
 
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    if (showDiagnosticsDialog && diagnostics != null) {
+                        AlertDialog(
+                            onDismissRequest = { showDiagnosticsDialog = false },
+                            icon = { Icon(Icons.Rounded.BugReport, contentDescription = null) },
+                            title = { Text("Cloud AI Diagnostics") },
+                            text = {
+                                Text(
+                                    com.example.core.firebase.FirebaseDiagnostics.formatReport(diagnostics),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = { showDiagnosticsDialog = false },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) { Text("Close") }
+                            }
+                        )
+                    }
+
                     Surface(
                         color = MaterialTheme.colorScheme.secondaryContainer,
-                        modifier = Modifier.fillMaxWidth()
+                        onClick = { if (diagnostics != null) showDiagnosticsDialog = true },
+                        modifier = Modifier.fillMaxWidth().testTag("local_mode_banner")
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -176,11 +199,20 @@ fun LocalJarvisShell(
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = "On-Device Mode • Add google-services.json to enable Cloud AI & Sign-In",
+                                text = diagnostics?.summaryReason
+                                    ?: "On-Device Mode • Add google-services.json to enable Cloud AI & Sign-In",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                maxLines = 2
+                                maxLines = 2,
+                                modifier = Modifier.weight(1f)
                             )
+                            if (diagnostics != null) {
+                                Text(
+                                    text = "Details",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                     }
 
