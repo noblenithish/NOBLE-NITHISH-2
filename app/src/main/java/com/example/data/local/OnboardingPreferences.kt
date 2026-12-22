@@ -78,6 +78,8 @@ data class JarvisLocalSettings(
     val onboardingDone: Boolean = false,
     val voiceProfile: JarvisVoiceProfile = JarvisVoiceProfile.CLASSIC_JARVIS,
     val wakeWord: String = "JARVIS",
+    val backgroundListeningEnabled: Boolean = false,
+    val handsFreeMode: Boolean = true,
     val useLongTermMemory: Boolean = true,
     val privacyKillSwitch: Boolean = false,
     val llmProvider: LlmProviderOption = LlmProviderOption.FIREBASE_GEMINI
@@ -89,6 +91,8 @@ class OnboardingPreferences(private val context: Context) {
     private val keyOnboardingDone = booleanPreferencesKey("onboarding_done")
     private val keyVoiceProfile = stringPreferencesKey("voice_profile")
     private val keyWakeWord = stringPreferencesKey("wake_word")
+    private val keyBackgroundListening = booleanPreferencesKey("background_listening_enabled")
+    private val keyHandsFreeMode = booleanPreferencesKey("hands_free_mode")
     private val keyUseMemory = booleanPreferencesKey("use_long_term_memory")
     private val keyPrivacyKillSwitch = booleanPreferencesKey("privacy_kill_switch")
     private val keyLlmProvider = stringPreferencesKey("llm_provider")
@@ -106,6 +110,8 @@ class OnboardingPreferences(private val context: Context) {
             onboardingDone = prefs[keyOnboardingDone] ?: false,
             voiceProfile = JarvisVoiceProfile.fromKey(prefs[keyVoiceProfile]),
             wakeWord = prefs[keyWakeWord].orEmpty().ifBlank { "JARVIS" },
+            backgroundListeningEnabled = prefs[keyBackgroundListening] ?: false,
+            handsFreeMode = prefs[keyHandsFreeMode] ?: true,
             useLongTermMemory = prefs[keyUseMemory] ?: true,
             privacyKillSwitch = prefs[keyPrivacyKillSwitch] ?: false,
             llmProvider = LlmProviderOption.fromKey(prefs[keyLlmProvider])
@@ -123,6 +129,14 @@ class OnboardingPreferences(private val context: Context) {
     suspend fun setWakeWord(word: String) {
         val cleaned = word.trim().uppercase().take(20).ifBlank { "JARVIS" }
         context.jarvisDataStore.edit { prefs -> prefs[keyWakeWord] = cleaned }
+    }
+
+    suspend fun setBackgroundListeningEnabled(enabled: Boolean) {
+        context.jarvisDataStore.edit { prefs -> prefs[keyBackgroundListening] = enabled }
+    }
+
+    suspend fun setHandsFreeMode(enabled: Boolean) {
+        context.jarvisDataStore.edit { prefs -> prefs[keyHandsFreeMode] = enabled }
     }
 
     suspend fun setUseLongTermMemory(enabled: Boolean) {

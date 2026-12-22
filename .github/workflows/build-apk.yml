@@ -28,7 +28,7 @@ jobs:
             SDKMANAGER="$(command -v sdkmanager)"
           fi
           { yes || true; } | "$SDKMANAGER" --licenses
-          "$SDKMANAGER" "platform-tools" "platforms;android-36.1"
+          "$SDKMANAGER" "platform-tools" "platforms;android-36.1" "build-tools;36.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -55,7 +55,11 @@ jobs:
           fi
 
       - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon
+        run: |
+          if [ ! -f app/google-services.json ]; then
+            echo "::warning::app/google-services.json is missing; building with WARN strategy."
+          fi
+          gradle :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4

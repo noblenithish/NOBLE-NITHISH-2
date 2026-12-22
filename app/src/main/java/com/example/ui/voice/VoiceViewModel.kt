@@ -59,6 +59,14 @@ class VoiceViewModel(
     private val lastActionSummary = MutableStateFlow<String?>(null)
     private val localError = MutableStateFlow<String?>(null)
 
+    init {
+        viewModelScope.launch {
+            onboardingPreferences.localSettings.collect { local ->
+                handsFree.value = local.handsFreeMode
+            }
+        }
+    }
+
     private val preferencesFlow = preferencesRepository.observePreferences(userId)
         .catch { emit(AssistantPreferences(userId = userId)) }
 
@@ -108,7 +116,11 @@ class VoiceViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), VoiceUiState())
 
     fun toggleHandsFree() {
-        handsFree.value = !handsFree.value
+        val next = !handsFree.value
+        handsFree.value = next
+        viewModelScope.launch {
+            onboardingPreferences.setHandsFreeMode(next)
+        }
     }
 
     fun onOrbTap() {

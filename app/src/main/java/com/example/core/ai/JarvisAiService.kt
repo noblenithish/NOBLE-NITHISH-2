@@ -7,15 +7,57 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+internal const val PRIMARY_MODEL_ID = "gemini-3.8-flash"
+internal const val FALLBACK_MODEL_ID = "gemini-3.5-flash-lite"
+internal const val PRIMARY_TIMEOUT_MS = 25_000L
+internal const val FALLBACK_TIMEOUT_MS = 35_000L
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded"
+)
+
+internal fun isTransientAiFailure(e: Exception): Boolean {
+    if (e is RequestTimeoutException || e is QuotaExceededException) {
+        return true
+    }
+    if (e is ServerException) {
+        val message = e.message.orEmpty().lowercase()
+        if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+            return false
+        }
+        return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+            TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+    }
+    return false
+}
 
 data class AiRequestContext(
     val userName: String,
@@ -38,27 +80,51 @@ class FirebaseJarvisAiService : JarvisAiService {
 
     private var cachedKey: Pair<String, String>? = null
     private var cachedModel: GenerativeModel? = null
+    private var cachedFallbackKey: Pair<String, String>? = null
+    private var cachedFallbackModel: GenerativeModel? = null
+
+    private fun buildModel(modelName: String, systemPrompt: String): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = if (modelName == FALLBACK_MODEL_ID) {
+                        ThinkingLevel.MINIMAL
+                    } else {
+                        ThinkingLevel.LOW
+                    }
+                }
+            },
+            systemInstruction = content { text(systemPrompt) }
+        )
 
     private fun getOrCreateModel(modelName: String, systemPrompt: String): GenerativeModel {
         val key = modelName to systemPrompt
         val existing = cachedModel
-        if (existing != null && cachedKey == key) {
-            return existing
+        if (existing != null && cachedKey == key) return existing
+        return buildModel(modelName, systemPrompt).also {
+            cachedKey = key
+            cachedModel = it
         }
-        val created = Firebase.ai.generativeModel(
-            modelName = modelName,
-            systemInstruction = content { text(systemPrompt) }
-        )
-        cachedKey = key
-        cachedModel = created
-        return created
+    }
+
+    private fun getOrCreateFallbackModel(primaryModelId: String, systemPrompt: String): GenerativeModel {
+        val fallbackId = if (primaryModelId == FALLBACK_MODEL_ID) PRIMARY_MODEL_ID else FALLBACK_MODEL_ID
+        val key = fallbackId to systemPrompt
+        val existing = cachedFallbackModel
+        if (existing != null && cachedFallbackKey == key) return existing
+        return buildModel(fallbackId, systemPrompt).also {
+            cachedFallbackKey = key
+            cachedFallbackModel = it
+        }
     }
 
     override fun streamReply(prompt: String, context: AiRequestContext): Flow<AiStreamEvent> = flow {
         val prefs = context.preferences
         val systemPrompt = buildSystemPrompt(context)
         val modelName = prefs.resolvedModel().modelId
-        val model = getOrCreateModel(modelName, systemPrompt)
+        val primary = getOrCreateModel(modelName, systemPrompt)
+        val fallback = getOrCreateFallbackModel(modelName, systemPrompt)
 
         val historyContent: List<Content> = context.recentHistory
             .filter { it.content.isNotBlank() }
@@ -67,11 +133,10 @@ class FirebaseJarvisAiService : JarvisAiService {
                 content(role) { text(msg.content) }
             }
 
-        val chat = model.startChat(history = historyContent)
-        val accumulated = StringBuilder()
-
-        try {
-            withTimeout(60_000L) {
+        suspend fun streamWithModel(model: GenerativeModel, timeoutMs: Long): String {
+            val chat = model.startChat(history = historyContent)
+            val accumulated = StringBuilder()
+            withTimeout(timeoutMs) {
                 chat.sendMessageStream(prompt).collect { chunk ->
                     val piece = chunk.text.orEmpty()
                     if (piece.isNotEmpty()) {
@@ -80,18 +145,38 @@ class FirebaseJarvisAiService : JarvisAiService {
                     }
                 }
             }
-            val finalText = accumulated.toString().trim()
+            return accumulated.toString().trim()
+        }
+
+        try {
+            val finalText = try {
+                streamWithModel(primary, PRIMARY_TIMEOUT_MS)
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Primary chat model timed out; falling back", e)
+                streamWithModel(fallback, FALLBACK_TIMEOUT_MS)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e)) throw e
+                Log.w(TAG, "Primary chat model hit transient error (${e.message}); falling back", e)
+                streamWithModel(fallback, FALLBACK_TIMEOUT_MS)
+            }
+
             if (finalText.isBlank()) {
                 throw IllegalStateException("AI model returned an empty response.")
             }
             emit(AiStreamEvent.Complete(finalText))
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "AI generation timed out", e)
-            throw IllegalStateException("Response timed out after 60 seconds. Please try again.", e)
+            Log.e(TAG, "AI generation timed out after fallback attempt", e)
+            throw IllegalStateException("Response timed out. Please try again.", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Firebase AI generation failed", e)
+            if (isTransientAiFailure(e)) {
+                throw IllegalStateException("Gemini AI is temporarily overloaded. Please wait a moment and try again.", e)
+            }
             throw e
         }
     }

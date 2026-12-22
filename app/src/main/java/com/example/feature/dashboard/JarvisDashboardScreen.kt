@@ -62,7 +62,8 @@ fun JarvisDashboardScreen(
         val micGranted = results[Manifest.permission.RECORD_AUDIO] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (micGranted && !localSettings.privacyKillSwitch) {
-            JarvisVoiceController.startService(context, localSettings.wakeWord)
+            val started = JarvisVoiceController.startService(context, localSettings.wakeWord)
+            scope.launch { onboardingPreferences.setBackgroundListeningEnabled(started) }
         }
     }
 
@@ -195,6 +196,7 @@ fun JarvisDashboardScreen(
                         onCheckedChange = { enable ->
                             if (!enable) {
                                 JarvisVoiceController.stopService(context)
+                                scope.launch { onboardingPreferences.setBackgroundListeningEnabled(false) }
                             } else {
                                 val perms = buildList {
                                     add(Manifest.permission.RECORD_AUDIO)
@@ -205,7 +207,8 @@ fun JarvisDashboardScreen(
                                 val micOk = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
                                     PackageManager.PERMISSION_GRANTED
                                 if (micOk) {
-                                    JarvisVoiceController.startService(context, localSettings.wakeWord)
+                                    val started = JarvisVoiceController.startService(context, localSettings.wakeWord)
+                                    scope.launch { onboardingPreferences.setBackgroundListeningEnabled(started) }
                                 } else {
                                     permissionLauncher.launch(perms)
                                 }

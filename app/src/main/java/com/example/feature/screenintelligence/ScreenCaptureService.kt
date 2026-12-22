@@ -37,22 +37,28 @@ sealed interface CaptureState {
     data class Error(val message: String) : CaptureState
 }
 
-object ScreenCaptureBridge {
+interface ScreenIntelligenceController {
+    val state: StateFlow<CaptureState>
+    fun requestSingleCapture(context: Context, resultCode: Int, data: Intent)
+    fun clearCapture()
+}
+
+object ScreenCaptureBridge : ScreenIntelligenceController {
     const val EXTRA_RESULT_CODE = "extra_result_code"
     const val EXTRA_RESULT_DATA = "extra_result_data"
 
     private val _state = MutableStateFlow<CaptureState>(CaptureState.Idle)
-    val state: StateFlow<CaptureState> = _state.asStateFlow()
+    override val state: StateFlow<CaptureState> = _state.asStateFlow()
 
     internal fun updateState(next: CaptureState) {
         _state.value = next
     }
 
-    fun clearCapture() {
+    override fun clearCapture() {
         _state.value = CaptureState.Idle
     }
 
-    fun requestSingleCapture(context: Context, resultCode: Int, data: Intent) {
+    override fun requestSingleCapture(context: Context, resultCode: Int, data: Intent) {
         if (resultCode != Activity.RESULT_OK) {
             _state.value = CaptureState.Error("Screen-sharing permission was cancelled.")
             return

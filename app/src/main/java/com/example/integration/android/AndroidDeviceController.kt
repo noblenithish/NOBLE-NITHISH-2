@@ -25,9 +25,20 @@ data class DeviceTelemetry(
     val sdkInt: Int
 )
 
-class AndroidDeviceController(private val context: Context) {
+interface AndroidDeviceController {
+    fun getTelemetry(): DeviceTelemetry
+    fun launchApp(appName: String): Result<String>
+    fun openWebsite(rawUrl: String): Result<String>
+    fun dialOrCall(phoneNumber: String, placeDirectCall: Boolean): Result<String>
+    fun prepareSms(recipient: String, messageBody: String): Result<String>
+    fun setAlarm(label: String, delayMinutes: Int): Result<String>
+    fun openSettingsPage(page: String): Result<String>
+    fun getLastKnownLocationSummary(): Result<String>
+}
 
-    fun getTelemetry(): DeviceTelemetry {
+class DefaultAndroidDeviceController(private val context: Context) : AndroidDeviceController {
+
+    override fun getTelemetry(): DeviceTelemetry {
         val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
@@ -46,7 +57,7 @@ class AndroidDeviceController(private val context: Context) {
         )
     }
 
-    fun launchApp(appName: String): Result<String> {
+    override fun launchApp(appName: String): Result<String> {
         val needle = appName.trim().lowercase(Locale.getDefault())
         if (needle.isBlank()) return Result.failure(IllegalArgumentException("No app name specified."))
 
@@ -87,7 +98,7 @@ class AndroidDeviceController(private val context: Context) {
         return Result.failure(IllegalStateException("Could not find an installed app matching \"$appName\"."))
     }
 
-    fun openWebsite(rawUrl: String): Result<String> {
+    override fun openWebsite(rawUrl: String): Result<String> {
         val trimmed = rawUrl.trim()
         val url = when {
             trimmed.startsWith("http://", ignoreCase = true) ||
@@ -104,7 +115,7 @@ class AndroidDeviceController(private val context: Context) {
         }
     }
 
-    fun dialOrCall(phoneNumber: String, placeDirectCall: Boolean): Result<String> {
+    override fun dialOrCall(phoneNumber: String, placeDirectCall: Boolean): Result<String> {
         val cleaned = phoneNumber.filter { it.isDigit() || it == '+' || it == '*' || it == '#' }
         if (cleaned.isBlank()) {
             return Result.failure(IllegalArgumentException("No valid phone number provided."))
@@ -122,7 +133,7 @@ class AndroidDeviceController(private val context: Context) {
         }
     }
 
-    fun prepareSms(recipient: String, messageBody: String): Result<String> {
+    override fun prepareSms(recipient: String, messageBody: String): Result<String> {
         val uri = Uri.parse("smsto:${Uri.encode(recipient.trim())}")
         val intent = Intent(Intent.ACTION_SENDTO, uri).apply {
             putExtra("sms_body", messageBody)
@@ -134,7 +145,7 @@ class AndroidDeviceController(private val context: Context) {
         }
     }
 
-    fun setAlarm(label: String, delayMinutes: Int): Result<String> {
+    override fun setAlarm(label: String, delayMinutes: Int): Result<String> {
         val cal = Calendar.getInstance().apply {
             add(Calendar.MINUTE, delayMinutes.coerceAtLeast(1))
         }
@@ -154,7 +165,7 @@ class AndroidDeviceController(private val context: Context) {
         }
     }
 
-    fun openSettingsPage(page: String): Result<String> {
+    override fun openSettingsPage(page: String): Result<String> {
         val key = page.lowercase(Locale.getDefault())
         val action = when {
             key.contains("wifi") || key.contains("wi-fi") -> Settings.ACTION_WIFI_SETTINGS
@@ -175,7 +186,7 @@ class AndroidDeviceController(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun getLastKnownLocationSummary(): Result<String> {
+    override fun getLastKnownLocationSummary(): Result<String> {
         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
         if (!granted) {

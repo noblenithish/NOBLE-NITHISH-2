@@ -29,6 +29,7 @@ import com.example.R
 import com.example.core.ai.LlmProvider
 import com.example.core.ai.ScreenAnalysisResult
 import com.example.data.model.AiModelOption
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -72,6 +73,8 @@ fun ScreenIntelligenceScreen(
                     userQuestion = question,
                     modelId = AiModelOption.GEMINI_FLASH.modelId
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 errorMsg = e.localizedMessage ?: "Screen analysis failed."
             } finally {
@@ -216,6 +219,8 @@ fun ScreenIntelligenceScreen(
                                                 userQuestion = question,
                                                 modelId = AiModelOption.GEMINI_FLASH.modelId
                                             )
+                                        } catch (e: CancellationException) {
+                                            throw e
                                         } catch (e: Exception) {
                                             errorMsg = e.localizedMessage ?: "Re-analysis failed."
                                         } finally {

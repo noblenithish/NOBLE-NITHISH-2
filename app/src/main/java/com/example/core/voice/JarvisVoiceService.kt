@@ -44,19 +44,27 @@ interface WakeWordDetector {
     fun stop()
 }
 
-object JarvisVoiceController {
+interface VoiceServiceController {
+    val status: StateFlow<WakeWordServiceStatus>
+    val wakeCommands: SharedFlow<String>
+    val rmsLevel: StateFlow<Float>
+    fun startService(context: Context, wakeWord: String): Boolean
+    fun stopService(context: Context)
+}
+
+object JarvisVoiceController : VoiceServiceController {
     const val EXTRA_WAKE_WORD = "extra_wake_word"
     const val ACTION_START = "com.example.action.VOICE_START"
     const val ACTION_STOP = "com.example.action.VOICE_STOP"
 
     private val _status = MutableStateFlow<WakeWordServiceStatus>(WakeWordServiceStatus.Stopped)
-    val status: StateFlow<WakeWordServiceStatus> = _status.asStateFlow()
+    override val status: StateFlow<WakeWordServiceStatus> = _status.asStateFlow()
 
     private val _wakeCommands = MutableSharedFlow<String>(extraBufferCapacity = 4)
-    val wakeCommands: SharedFlow<String> = _wakeCommands.asSharedFlow()
+    override val wakeCommands: SharedFlow<String> = _wakeCommands.asSharedFlow()
 
     private val _rmsLevel = MutableStateFlow(0f)
-    val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
+    override val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
 
     internal fun updateStatus(next: WakeWordServiceStatus) {
         _status.value = next
@@ -70,7 +78,7 @@ object JarvisVoiceController {
         _wakeCommands.tryEmit(command)
     }
 
-    fun startService(context: Context, wakeWord: String): Boolean {
+    override fun startService(context: Context, wakeWord: String): Boolean {
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         if (!hasMic) {
@@ -91,7 +99,7 @@ object JarvisVoiceController {
         }
     }
 
-    fun stopService(context: Context) {
+    override fun stopService(context: Context) {
         runCatching {
             context.stopService(Intent(context, JarvisVoiceService::class.java))
         }

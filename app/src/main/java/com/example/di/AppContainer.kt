@@ -6,25 +6,41 @@ import com.example.core.ai.FirebaseGeminiProvider
 import com.example.core.ai.FirebaseJarvisAiService
 import com.example.core.ai.JarvisAiService
 import com.example.core.ai.LlmProvider
+import com.example.core.automation.ActionExecutor
 import com.example.core.automation.ActionRegistry
 import com.example.core.automation.ActionResult
 import com.example.core.automation.AutomationEngine
+import com.example.core.automation.ConfirmationManager
+import com.example.core.automation.DefaultPermissionValidator
+import com.example.core.automation.PermissionValidator
 import com.example.core.automation.RegisteredAction
+import com.example.core.automation.TaskStateTracker
+import com.example.core.common.AppDispatchers
+import com.example.core.common.DefaultAppDispatchers
 import com.example.core.database.JarvisDatabase
 import com.example.core.database.JarvisLocalRepository
+import com.example.core.network.DefaultNetworkConfigProvider
+import com.example.core.network.NetworkConfigProvider
 import com.example.core.reminder.ReminderScheduler
 import com.example.core.security.PermissionMonitor
 import com.example.core.speech.AndroidSpeechInputService
 import com.example.core.speech.JarvisSpeechOutputService
 import com.example.core.speech.SpeechInputService
 import com.example.core.speech.SpeechOutputService
+import com.example.core.voice.JarvisVoiceController
+import com.example.core.voice.VoiceServiceController
 import com.example.data.local.OnboardingPreferences
 import com.example.data.model.TaskPriority
 import com.example.data.repository.AssistantRepository
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.PreferencesRepository
 import com.example.data.repository.UserProfileRepository
+import com.example.feature.screenintelligence.ScreenCaptureBridge
+import com.example.feature.screenintelligence.ScreenIntelligenceController
 import com.example.integration.android.AndroidDeviceController
+import com.example.integration.android.DefaultAndroidDeviceController
+import com.example.integration.messaging.MessagingIntegration
+import com.example.integration.messaging.SmsMessagingIntegration
 import com.example.integration.services.AndroidCalendarIntegration
 import com.example.integration.services.AndroidGmailIntegration
 import com.example.integration.services.BookingIntegration
@@ -46,6 +62,9 @@ class AppContainer(context: Context) {
         FirebaseFirestore.getInstance(databaseId)
     }
 
+    val dispatchers: AppDispatchers by lazy { DefaultAppDispatchers() }
+    val networkConfig: NetworkConfigProvider by lazy { DefaultNetworkConfigProvider() }
+
     val onboardingPreferences = OnboardingPreferences(appContext)
     val reminderScheduler = ReminderScheduler(appContext).apply { ensureChannel() }
     val permissionMonitor by lazy { PermissionMonitor(appContext) }
@@ -63,18 +82,36 @@ class AppContainer(context: Context) {
     val speechInput: SpeechInputService by lazy { AndroidSpeechInputService(appContext) }
     val speechOutput: SpeechOutputService by lazy { JarvisSpeechOutputService(appContext, onboardingPreferences) }
 
-    val deviceController by lazy { AndroidDeviceController(appContext) }
+    val deviceController: AndroidDeviceController by lazy { DefaultAndroidDeviceController(appContext) }
+    val voiceServiceController: VoiceServiceController = JarvisVoiceController
+    val screenIntelligenceController: ScreenIntelligenceController = ScreenCaptureBridge
+
     val gmailIntegration: GmailIntegration by lazy { AndroidGmailIntegration(appContext) }
     val calendarIntegration: CalendarIntegration by lazy { AndroidCalendarIntegration(appContext) }
+    val messagingIntegration: MessagingIntegration by lazy { SmsMessagingIntegration(deviceController) }
     val shoppingIntegration: ShoppingIntegration by lazy { DeepLinkShoppingIntegration(appContext) }
     val bookingIntegration: BookingIntegration by lazy { DeepLinkBookingIntegration(appContext) }
 
     val actionRegistry: ActionRegistry by lazy { buildActionRegistry() }
-    val automationEngine: AutomationEngine by lazy { AutomationEngine(actionRegistry, localRepository) }
+    val permissionValidator: PermissionValidator by lazy { DefaultPermissionValidator() }
+    val confirmationManager: ConfirmationManager by lazy { ConfirmationManager() }
+    val taskStateTracker: TaskStateTracker by lazy { TaskStateTracker() }
+    val actionExecutor: ActionExecutor by lazy { ActionExecutor(localRepository) }
+    val automationEngine: AutomationEngine by lazy {
+        AutomationEngine(
+            registry = actionRegistry,
+            localRepository = localRepository,
+            permissionValidator = permissionValidator,
+            confirmationManager = confirmationManager,
+            taskStateTracker = taskStateTracker,
+            actionExecutor = actionExecutor
+        )
+    }
 
     fun serviceDescriptors(): List<ServiceIntegrationDescriptor> = listOf(
         gmailIntegration.status(),
         calendarIntegration.status(),
+        messagingIntegration.status(),
         shoppingIntegration.status(),
         bookingIntegration.status()
     )

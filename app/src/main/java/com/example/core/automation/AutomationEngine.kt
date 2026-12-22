@@ -80,51 +80,28 @@ class ActionRegistry {
 
 class AutomationEngine(
     private val registry: ActionRegistry,
-    private val localRepository: JarvisLocalRepository
+    private val localRepository: JarvisLocalRepository,
+    private val permissionValidator: PermissionValidator = DefaultPermissionValidator(),
+    private val confirmationManager: ConfirmationManager = ConfirmationManager(),
+    private val taskStateTracker: TaskStateTracker = TaskStateTracker(),
+    private val actionExecutor: ActionExecutor = ActionExecutor(localRepository)
 ) {
-    private val _runs = MutableStateFlow<List<TaskRun>>(emptyList())
-    val runs: StateFlow<List<TaskRun>> = _runs.asStateFlow()
-
-    private val _pendingConfirmations = MutableStateFlow<List<PendingConfirmation>>(emptyList())
-    val pendingConfirmations: StateFlow<List<PendingConfirmation>> = _pendingConfirmations.asStateFlow()
-
-    private val confirmationWaiters = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
-    private val cancelledRuns = ConcurrentHashMap.newKeySet<String>()
+    val runs: StateFlow<List<TaskRun>> = taskStateTracker.runs
+    val pendingConfirmations: StateFlow<List<PendingConfirmation>> = confirmationManager.pendingConfirmations
 
     fun catalogText(): String = registry.catalogText()
 
     fun approveConfirmation(confirmationId: String) {
-        confirmationWaiters.remove(confirmationId)?.complete(true)
-        _pendingConfirmations.update { list -> list.filterNot { it.id == confirmationId } }
+        confirmationManager.approve(confirmationId)
     }
 
     fun denyConfirmation(confirmationId: String) {
-        confirmationWaiters.remove(confirmationId)?.complete(false)
-        _pendingConfirmations.update { list -> list.filterNot { it.id == confirmationId } }
+        confirmationManager.deny(confirmationId)
     }
 
     fun cancelRun(runId: String) {
-        cancelledRuns.add(runId)
-        val toCancel = _pendingConfirmations.value.filter { it.runId == runId }
-        toCancel.forEach { conf ->
-            confirmationWaiters.remove(conf.id)?.complete(false)
-        }
-        _pendingConfirmations.update { list -> list.filterNot { it.runId == runId } }
-        _runs.update { list ->
-            list.map { run ->
-                if (run.runId == runId) {
-                    run.copy(
-                        isActive = false,
-                        isCancelled = true,
-                        steps = run.steps.map { step ->
-                            if (step.status == StepStatus.PENDING || step.status == StepStatus.AWAITING_CONFIRMATION) {
-                                step.copy(status = StepStatus.CANCELLED, detail = "Cancelled by user.")
-                            } else step
-                        }
-                    )
-                } else run
-            }
-        }
+        taskStateTracker.markCancelled(runId)
+        confirmationManager.cancelForRun(runId)
     }
 
     suspend fun executePlan(
@@ -144,16 +121,15 @@ class AutomationEngine(
                 requiresConfirmation = step.requiresConfirmation
             )
         }
-        val run = TaskRun(runId = runId, userRequest = userRequest, steps = initialSteps)
-        _runs.update { listOf(run) + it.take(19) }
+        taskStateTracker.startRun(runId, userRequest, initialSteps)
 
         val outcomes = mutableListOf<String>()
 
         for ((index, planned) in plannedSteps.withIndex()) {
             val stepId = initialSteps[index].id
-            if (cancelledRuns.contains(runId)) {
-                updateStep(runId, stepId, StepStatus.CANCELLED, "Cancelled by user.")
-                localRepository.logStep(runId, userRequest, planned.title, planned.actionId, "CANCELLED", "Cancelled by user.")
+            if (taskStateTracker.isCancelled(runId)) {
+                taskStateTracker.updateStep(runId, stepId, StepStatus.CANCELLED, "Cancelled by user.")
+                localRepository.logStep(runId, userRequest, planned.title, planned.actionId, StepStatus.CANCELLED.name, "Cancelled by user.")
                 outcomes.add("${planned.title}: cancelled")
                 continue
             }
@@ -161,17 +137,17 @@ class AutomationEngine(
             val action = registry.get(planned.actionId)
             if (action == null) {
                 val msg = "Action '${planned.actionId}' is not registered."
-                updateStep(runId, stepId, StepStatus.FAILED, msg)
-                localRepository.logStep(runId, userRequest, planned.title, planned.actionId, "FAILED", msg)
+                taskStateTracker.updateStep(runId, stepId, StepStatus.FAILED, msg)
+                localRepository.logStep(runId, userRequest, planned.title, planned.actionId, StepStatus.FAILED.name, msg)
                 outcomes.add("${planned.title}: unavailable")
                 continue
             }
 
             // 1. Permission validation
-            val missingPerm = action.validatePermission()
+            val missingPerm = permissionValidator.validate(action)
             if (missingPerm != null) {
-                updateStep(runId, stepId, StepStatus.NEEDS_PERMISSION, missingPerm)
-                localRepository.logStep(runId, userRequest, planned.title, planned.actionId, "NEEDS_PERMISSION", missingPerm)
+                taskStateTracker.updateStep(runId, stepId, StepStatus.NEEDS_PERMISSION, missingPerm)
+                localRepository.logStep(runId, userRequest, planned.title, planned.actionId, StepStatus.NEEDS_PERMISSION.name, missingPerm)
                 outcomes.add("${planned.title}: requires permission ($missingPerm)")
                 continue
             }
@@ -179,90 +155,50 @@ class AutomationEngine(
             // 2. Explicit user confirmation gate for consequential actions
             val mustConfirm = planned.requiresConfirmation || action.consequentialByDefault
             if (mustConfirm) {
-                val confId = UUID.randomUUID().toString()
-                val summary = buildString {
-                    append(planned.title)
-                    if (planned.target.isNotBlank()) append(" — Target: ${planned.target}")
-                    if (planned.detail.isNotBlank()) append("\n${planned.detail}")
-                }
-                val waiter = CompletableDeferred<Boolean>()
-                confirmationWaiters[confId] = waiter
-                _pendingConfirmations.update {
-                    it + PendingConfirmation(
-                        id = confId,
-                        runId = runId,
-                        stepTitle = planned.title,
-                        actionId = planned.actionId,
-                        summary = summary
-                    )
-                }
-                updateStep(runId, stepId, StepStatus.AWAITING_CONFIRMATION, "Waiting for your approval...")
-                val approved = waiter.await()
-                if (!approved || cancelledRuns.contains(runId)) {
+                taskStateTracker.updateStep(runId, stepId, StepStatus.AWAITING_CONFIRMATION, "Waiting for your approval...")
+                val approved = confirmationManager.requestConfirmation(runId, planned)
+                if (!approved || taskStateTracker.isCancelled(runId)) {
                     val reason = "Declined or cancelled before execution."
-                    updateStep(runId, stepId, StepStatus.CANCELLED, reason)
+                    taskStateTracker.updateStep(runId, stepId, StepStatus.CANCELLED, reason)
                     localRepository.logStep(
-                        runId, userRequest, planned.title, planned.actionId, "CANCELLED", reason, requiresConfirmation = true
+                        runId, userRequest, planned.title, planned.actionId, StepStatus.CANCELLED.name, reason, requiresConfirmation = true
                     )
                     outcomes.add("${planned.title}: declined")
                     continue
                 }
             }
 
-            // 3. Execute verified handler
-            updateStep(runId, stepId, StepStatus.RUNNING, "Executing...")
-            val result = try {
-                action.execute(planned)
-            } catch (e: Exception) {
-                Log.e(TAG, "Action ${planned.actionId} failed", e)
-                ActionResult.Failed(e.localizedMessage ?: "Execution error.")
-            }
+            // 3. Execute verified handler and log truthful outcome
+            taskStateTracker.updateStep(runId, stepId, StepStatus.RUNNING, "Executing...")
+            val result = actionExecutor.execute(
+                runId = runId,
+                userRequest = userRequest,
+                planned = planned,
+                action = action,
+                requiresConfirmation = mustConfirm
+            )
 
             when (result) {
                 is ActionResult.Completed -> {
-                    updateStep(runId, stepId, StepStatus.COMPLETED, result.message)
-                    localRepository.logStep(runId, userRequest, planned.title, planned.actionId, "COMPLETED", result.message, mustConfirm)
+                    taskStateTracker.updateStep(runId, stepId, StepStatus.COMPLETED, result.message)
                     outcomes.add("${planned.title}: ${result.message}")
                 }
                 is ActionResult.NeedsPermission -> {
-                    updateStep(runId, stepId, StepStatus.NEEDS_PERMISSION, result.permissionHint)
-                    localRepository.logStep(runId, userRequest, planned.title, planned.actionId, "NEEDS_PERMISSION", result.permissionHint, mustConfirm)
+                    taskStateTracker.updateStep(runId, stepId, StepStatus.NEEDS_PERMISSION, result.permissionHint)
                     outcomes.add("${planned.title}: ${result.permissionHint}")
                 }
                 is ActionResult.Unavailable -> {
-                    updateStep(runId, stepId, StepStatus.FAILED, result.reason)
-                    localRepository.logStep(runId, userRequest, planned.title, planned.actionId, "UNAVAILABLE", result.reason, mustConfirm)
+                    taskStateTracker.updateStep(runId, stepId, StepStatus.FAILED, result.reason)
                     outcomes.add("${planned.title}: ${result.reason}")
                 }
                 is ActionResult.Failed -> {
-                    updateStep(runId, stepId, StepStatus.FAILED, result.reason)
-                    localRepository.logStep(runId, userRequest, planned.title, planned.actionId, "FAILED", result.reason, mustConfirm)
+                    taskStateTracker.updateStep(runId, stepId, StepStatus.FAILED, result.reason)
                     outcomes.add("${planned.title}: ${result.reason}")
                 }
             }
         }
 
-        _runs.update { list ->
-            list.map { r -> if (r.runId == runId) r.copy(isActive = false) else r }
-        }
-        cancelledRuns.remove(runId)
+        taskStateTracker.finishRun(runId)
         return outcomes
-    }
-
-    private fun updateStep(runId: String, stepId: String, status: StepStatus, detail: String) {
-        _runs.update { list ->
-            list.map { run ->
-                if (run.runId != runId) run
-                else run.copy(
-                    steps = run.steps.map { step ->
-                        if (step.id == stepId) step.copy(status = status, detail = detail) else step
-                    }
-                )
-            }
-        }
-    }
-
-    private companion object {
-        const val TAG = "AutomationEngine"
     }
 }

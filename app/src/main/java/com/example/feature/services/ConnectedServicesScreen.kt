@@ -78,6 +78,7 @@ fun ConnectedServicesScreen(
                 val icon = when (svc.id) {
                     "gmail" -> Icons.Rounded.Email
                     "calendar" -> Icons.Rounded.CalendarMonth
+                    "messaging" -> Icons.Rounded.Sms
                     "shopping" -> Icons.Rounded.ShoppingBag
                     "booking" -> Icons.Rounded.LocalMovies
                     else -> Icons.Rounded.Extension
@@ -121,6 +122,7 @@ fun ConnectedServicesScreen(
                                         "Created via Connected Services",
                                         System.currentTimeMillis() + 3_600_000L
                                     )
+                                    "messaging" -> container.messagingIntegration.prepareMessage("", "Hello from JARVIS")
                                     "shopping" -> container.shoppingIntegration.searchProducts("wireless headphones")
                                     else -> container.bookingIntegration.searchMovies("movies tonight")
                                 }
@@ -135,6 +137,7 @@ fun ConnectedServicesScreen(
                                 when (svc.id) {
                                     "gmail" -> "Test Email Draft Intent"
                                     "calendar" -> "Test Calendar Event Intent"
+                                    "messaging" -> "Test SMS Composer Intent"
                                     "shopping" -> "Open Shopping Search"
                                     else -> "Open Movie Showtimes Search"
                                 }

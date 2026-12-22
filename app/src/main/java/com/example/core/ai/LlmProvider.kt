@@ -10,10 +10,14 @@ import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
@@ -109,65 +113,60 @@ class FirebaseGeminiProvider : LlmProvider {
 
     private var cachedPlannerKey: Pair<String, String>? = null
     private var cachedPlannerModel: GenerativeModel? = null
+    private var cachedPlannerFallbackKey: Pair<String, String>? = null
+    private var cachedPlannerFallbackModel: GenerativeModel? = null
+
+    private fun thinkingLevelFor(modelId: String): ThinkingLevel =
+        if (modelId == FALLBACK_MODEL_ID) ThinkingLevel.MINIMAL else ThinkingLevel.LOW
+
+    private fun fallbackModelFor(modelId: String): String =
+        if (modelId == FALLBACK_MODEL_ID) PRIMARY_MODEL_ID else FALLBACK_MODEL_ID
+
+    private fun buildPlannerModel(modelId: String, systemPrompt: String): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelId,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = planSchema
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = thinkingLevelFor(modelId)
+                }
+            },
+            systemInstruction = content { text(systemPrompt) }
+        )
 
     private fun getOrCreatePlannerModel(modelId: String, systemPrompt: String): GenerativeModel {
         val key = modelId to systemPrompt
         val existing = cachedPlannerModel
         if (existing != null && cachedPlannerKey == key) return existing
-        val created = Firebase.ai.generativeModel(
-            modelName = modelId,
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = planSchema
-            },
-            systemInstruction = content { text(systemPrompt) }
-        )
-        cachedPlannerKey = key
-        cachedPlannerModel = created
-        return created
-    }
-
-    override fun streamChat(prompt: String, context: AiRequestContext): Flow<AiStreamEvent> =
-        chatService.streamReply(prompt, context)
-
-    override suspend fun planAndRespond(prompt: String, context: PlannerRequestContext): LlmPlanResult {
-        val modelId = context.preferences.resolvedModel().modelId
-        val systemPrompt = buildPlannerPrompt(context)
-        val model = getOrCreatePlannerModel(modelId, systemPrompt)
-
-        val history: List<Content> = context.recentHistory
-            .filter { it.content.isNotBlank() }
-            .takeLast(8)
-            .map { msg -> content(if (msg.isUser()) "user" else "model") { text(msg.content) } }
-
-        val chat = model.startChat(history = history)
-        return try {
-            val response = withTimeout(60_000L) {
-                chat.sendMessage(prompt)
-            }
-            val raw = response.text ?: throw IllegalStateException("Planner returned empty response.")
-            parsePlanJson(raw)
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Planner timed out", e)
-            throw IllegalStateException("AI planning timed out after 60 seconds. Please try again.", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Structured planning failed", e)
-            throw e
+        return buildPlannerModel(modelId, systemPrompt).also {
+            cachedPlannerKey = key
+            cachedPlannerModel = it
         }
     }
 
-    override suspend fun analyzeScreen(
-        bitmap: Bitmap,
-        userQuestion: String,
-        modelId: String
-    ): ScreenAnalysisResult {
-        val model = Firebase.ai.generativeModel(
+    private fun getOrCreatePlannerFallbackModel(modelId: String, systemPrompt: String): GenerativeModel {
+        val fallbackId = fallbackModelFor(modelId)
+        val key = fallbackId to systemPrompt
+        val existing = cachedPlannerFallbackModel
+        if (existing != null && cachedPlannerFallbackKey == key) return existing
+        return buildPlannerModel(fallbackId, systemPrompt).also {
+            cachedPlannerFallbackKey = key
+            cachedPlannerFallbackModel = it
+        }
+    }
+
+    private fun buildScreenModel(modelId: String): GenerativeModel =
+        Firebase.ai.generativeModel(
             modelName = modelId,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = screenSchema
+                maxOutputTokens = 4096
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = thinkingLevelFor(modelId)
+                }
             },
             systemInstruction = content {
                 text(
@@ -178,16 +177,66 @@ class FirebaseGeminiProvider : LlmProvider {
             }
         )
 
+    private val primaryScreenModel by lazy { buildScreenModel(PRIMARY_MODEL_ID) }
+    private val fallbackScreenModel by lazy { buildScreenModel(FALLBACK_MODEL_ID) }
+
+    override fun streamChat(prompt: String, context: AiRequestContext): Flow<AiStreamEvent> =
+        chatService.streamReply(prompt, context)
+
+    override suspend fun planAndRespond(prompt: String, context: PlannerRequestContext): LlmPlanResult {
+        val modelId = context.preferences.resolvedModel().modelId
+        val systemPrompt = buildPlannerPrompt(context)
+        val primary = getOrCreatePlannerModel(modelId, systemPrompt)
+        val fallback = getOrCreatePlannerFallbackModel(modelId, systemPrompt)
+
+        val history: List<Content> = context.recentHistory
+            .filter { it.content.isNotBlank() }
+            .takeLast(8)
+            .map { msg -> content(if (msg.isUser()) "user" else "model") { text(msg.content) } }
+
         return try {
-            val response = withTimeout(60_000L) {
-                model.generateContent(
-                    content {
-                        image(bitmap)
-                        text(userQuestion.ifBlank { "Explain what is on my screen, extract the key text, and suggest next actions." })
-                    }
-                )
+            val raw = runWithFallback(primary, fallback) { model ->
+                val chat = model.startChat(history = history)
+                val buffer = StringBuilder()
+                chat.sendMessageStream(prompt).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString()
             }
-            val raw = response.text ?: throw IllegalStateException("Screen analysis returned empty response.")
+            if (raw.isBlank()) throw IllegalStateException("Planner returned empty response.")
+            parsePlanJson(raw)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Planner timed out after fallback attempt", e)
+            throw IllegalStateException("AI planning timed out. Please try again.", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Structured planning failed", e)
+            throw friendlyAiException(e, "AI planning failed. Please try again.")
+        }
+    }
+
+    override suspend fun analyzeScreen(
+        bitmap: Bitmap,
+        userQuestion: String,
+        modelId: String
+    ): ScreenAnalysisResult {
+        val primary = if (modelId == FALLBACK_MODEL_ID) fallbackScreenModel else primaryScreenModel
+        val fallback = if (modelId == FALLBACK_MODEL_ID) primaryScreenModel else fallbackScreenModel
+        val requestContent = content {
+            image(bitmap)
+            text(userQuestion.ifBlank { "Explain what is on my screen, extract the key text, and suggest next actions." })
+        }
+
+        return try {
+            val raw = runWithFallback(primary, fallback) { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(requestContent).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString()
+            }
+            if (raw.isBlank()) throw IllegalStateException("Screen analysis returned empty response.")
             val json = JSONObject(raw)
             val uiArray = json.optJSONArray("uiElements")
             val uiList = buildList {
@@ -209,15 +258,43 @@ class FirebaseGeminiProvider : LlmProvider {
                 suggestedActions = actionList
             )
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Screen analysis timed out", e)
-            throw IllegalStateException("Screen analysis timed out after 60 seconds.", e)
+            Log.e(TAG, "Screen analysis timed out after fallback attempt", e)
+            throw IllegalStateException("Screen analysis timed out. Please try again.", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Screen analysis failed", e)
-            throw e
+            throw friendlyAiException(e, "Screen analysis failed. Please try again.")
         }
     }
+
+    private suspend fun <T> runWithFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(TAG, "Primary model hit transient error (${e.message}); falling back", e)
+        }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+    }
+
+    private fun friendlyAiException(e: Exception, defaultMsg: String): Exception =
+        if (isTransientAiFailure(e)) {
+            IllegalStateException("Gemini AI is temporarily overloaded. Please wait a moment and try again.", e)
+        } else {
+            e.takeIf { !it.localizedMessage.isNullOrBlank() } ?: IllegalStateException(defaultMsg, e)
+        }
 
     private fun buildPlannerPrompt(ctx: PlannerRequestContext): String {
         val prefs = ctx.preferences
