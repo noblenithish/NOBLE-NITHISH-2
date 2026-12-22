@@ -89,12 +89,34 @@ fun JarvisRoot(
     wakeLaunchFlow: StateFlow<WakeLaunchRequest> = remember { MutableStateFlow(WakeLaunchRequest()) },
     onWakeHandled: () -> Unit = {}
 ) {
-    val onboardingDone by container.onboardingPreferences.onboardingDone
-        .collectAsStateWithLifecycle(initialValue = null)
-    val currentUser by Firebase.auth.authStateFlow()
-        .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val firebaseAuth = remember(context) {
+        if (com.google.firebase.FirebaseApp.getApps(context).isNotEmpty()) {
+            runCatching { Firebase.auth }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    if (firebaseAuth == null) {
+        JarvisTheme(themeMode = AppThemeMode.DARK) {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = MaterialTheme.colorScheme.background
+            ) {
+                FirebaseMissingScreen()
+            }
+        }
+        return
+    }
+
+    val onboardingFlow = remember(container) {
+        container.onboardingPreferences.onboardingDone.catch { emit(false) }
+    }
+    val onboardingDone by onboardingFlow.collectAsStateWithLifecycle(initialValue = null)
+    val authFlow = remember(firebaseAuth) { firebaseAuth.authStateFlow() }
+    val currentUser by authFlow.collectAsStateWithLifecycle(initialValue = firebaseAuth.currentUser)
+    val scope = rememberCoroutineScope()
 
     var splashDone by remember { mutableStateOf(false) }
 
@@ -102,33 +124,40 @@ fun JarvisRoot(
     LaunchedEffect(onboardingDone, currentUser) {
         if (onboardingDone == true && currentUser == null && !autoSignInAttempted) {
             autoSignInAttempted = true
-            val credentialManager = CredentialManager.create(context)
-            attemptAutoSignIn(
-                context = context,
-                credentialManager = credentialManager,
-                onAuthSuccess = {},
-                onUnauthenticated = {},
-                scope = scope
-            )
+            runCatching {
+                CredentialManager.create(context)
+            }.onSuccess { credentialManager ->
+                attemptAutoSignIn(
+                    context = context,
+                    credentialManager = credentialManager,
+                    onAuthSuccess = {},
+                    onUnauthenticated = {},
+                    scope = scope
+                )
+            }
         }
     }
 
     val activeUid = currentUser?.uid
-    val themeMode = if (activeUid != null) {
-        val prefs by remember(activeUid) {
+    val preferencesFlow = remember(activeUid, container) {
+        if (activeUid != null) {
             container.preferencesRepository.observePreferences(activeUid)
                 .catch { emit(AssistantPreferences(userId = activeUid)) }
-        }.collectAsStateWithLifecycle(initialValue = AssistantPreferences(userId = activeUid))
-        prefs.resolvedThemeMode()
-    } else {
-        AppThemeMode.DARK
+        } else {
+            kotlinx.coroutines.flow.flowOf(AssistantPreferences())
+        }
     }
+    val activePrefs by preferencesFlow.collectAsStateWithLifecycle(
+        initialValue = AssistantPreferences(userId = activeUid.orEmpty())
+    )
+    val themeMode = if (activeUid != null) activePrefs.resolvedThemeMode() else AppThemeMode.DARK
 
     JarvisTheme(themeMode = themeMode) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background
         ) {
+            val signedInUser = currentUser
             when {
                 !splashDone -> SplashScreen(onFinished = { splashDone = true })
                 onboardingDone == null -> Box(Modifier.fillMaxSize())
@@ -137,27 +166,63 @@ fun JarvisRoot(
                         scope.launch { container.onboardingPreferences.setOnboardingDone(true) }
                     }
                 )
-                currentUser == null -> AuthScreen(onAuthSuccess = {})
+                signedInUser == null -> AuthScreen(onAuthSuccess = {})
                 else -> {
-                    val user = currentUser!!
-                    LaunchedEffect(user.uid) {
+                    LaunchedEffect(signedInUser.uid) {
                         container.userProfileRepository.ensureUserProfile(
-                            userId = user.uid,
-                            displayName = user.displayName ?: "JARVIS User",
-                            email = user.email,
-                            photoUrl = user.photoUrl?.toString()
+                            userId = signedInUser.uid,
+                            displayName = signedInUser.displayName ?: "JARVIS User",
+                            email = signedInUser.email,
+                            photoUrl = signedInUser.photoUrl?.toString()
                         )
-                        container.preferencesRepository.getPreferencesOrDefault(user.uid)
+                        container.preferencesRepository.getPreferencesOrDefault(signedInUser.uid)
                     }
-                    key(user.uid) {
+                    key(signedInUser.uid) {
                         AuthenticatedShell(
-                            currentUserId = user.uid,
+                            currentUserId = signedInUser.uid,
                             container = container,
                             wakeLaunchFlow = wakeLaunchFlow,
                             onWakeHandled = onWakeHandled
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FirebaseMissingScreen() {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .systemBarsPadding()
+            .padding(24.dp),
+        contentAlignment = androidx.compose.ui.Alignment.Center
+    ) {
+        Card(
+            shape = MaterialTheme.shapes.extraLarge,
+            modifier = Modifier.widthIn(max = 460.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = "Configuration warning",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(36.dp)
+                )
+                Text(
+                    text = "Firebase configuration missing",
+                    style = MaterialTheme.typography.headlineSmall
+                )
+                Text(
+                    text = "This build was compiled without a valid app/google-services.json file, so Firebase authentication and AI services cannot start. Include app/google-services.json in your build and reinstall the APK.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }

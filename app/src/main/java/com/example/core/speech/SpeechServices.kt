@@ -184,12 +184,16 @@ class JarvisSpeechOutputService(
     override val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
 
     init {
-        tts = TextToSpeech(context.applicationContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                configureJarvisFallbackVoice()
-                isLocalTtsReady = true
+        tts = runCatching {
+            TextToSpeech(context.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    configureJarvisFallbackVoice()
+                    isLocalTtsReady = true
+                }
             }
-        }
+        }.onFailure { e ->
+            Log.w(TAG, "Local TextToSpeech unavailable", e)
+        }.getOrNull()
     }
 
     override fun speak(text: String, pitch: Float, rate: Float, onComplete: (() -> Unit)?) {

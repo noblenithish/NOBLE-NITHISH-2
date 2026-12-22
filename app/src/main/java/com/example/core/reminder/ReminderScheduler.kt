@@ -69,8 +69,10 @@ class ReminderScheduler(private val context: Context) {
             ).apply {
                 description = "Scheduled reminders and alerts from JARVIS"
             }
-            val manager = context.getSystemService(NotificationManager::class.java)
-            manager?.createNotificationChannel(channel)
+            runCatching {
+                val manager = context.getSystemService(NotificationManager::class.java)
+                manager?.createNotificationChannel(channel)
+            }
         }
     }
 
